@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">多视频播放器</string>
+    <string name="add_videos">添加视频</string>
+    <string name="choose_videos">选择视频</string>
+    <string name="empty_title">选择本地视频</string>
+    <string name="empty_description">可一次多选，最多 %1$d 路同屏播放。</string>
+    <string name="pane_count">%1$d / %2$d</string>
+    <string name="capacity_reached">已添加 %1$d 路，移除一路后可以继续添加。</string>
+    <string name="some_skipped">最多同时播放 %1$d 路，其余视频未添加。</string>
+    <string name="duplicates_skipped">选中的视频已在播放列表中。</string>
+    <string name="picker_missing">设备上没有可用的文件选择器。</string>
+    <string name="unknown_video">视频</string>
+    <string name="play_all">全部播放</string>
+    <string name="pause_all">全部暂停</string>
+    <string name="display_settings">显示</string>
+    <string name="show_controls">播放控件</string>
+    <string name="show_titles">视频名称</string>
+    <string name="reveal_controls">显示 %1$s 的控件</string>
+    <string name="dismiss_controls">收起 %1$s 的控件</string>
+    <string name="play_video">播放 %1$s</string>
+    <string name="pause_video">暂停 %1$s</string>
+    <string name="retry_video">重试 %1$s</string>
+    <string name="remove_video">移除 %1$s</string>
+    <string name="unmute_video">播放 %1$s 的声音</string>
+    <string name="mute_video">静音 %1$s</string>
+    <string name="volume">音量</string>
+    <string name="volume_video">调节 %1$s 的音量</string>
+    <string name="volume_percent">%1$d%%</string>
+    <string name="seek_video">%1$s 的播放进度</string>
+    <string name="buffering">正在加载…</string>
+    <string name="cannot_read">无法读取此视频</string>
+    <string name="cannot_decode">无法解码，可能超出设备能力</string>
+    <string name="playback_failed">此视频无法播放</string>
+    <string name="time_minutes">%1$d:%2$02d</string>
+    <string name="time_hours">%1$d:%2$02d:%3$02d</string>
+    <string name="time_progress">%1$s / %2$s</string>
+</resources>
