@@ -16,6 +16,9 @@
     <string name="display_settings">显示</string>
     <string name="show_controls">播放控件</string>
     <string name="show_titles">视频名称</string>
+    <string name="snap_to_edges">边缘吸附</string>
+    <string name="reset_layout">重新排列</string>
+    <string name="resize_video">调整 %1$s 的大小</string>
     <string name="reveal_controls">显示 %1$s 的控件</string>
     <string name="dismiss_controls">收起 %1$s 的控件</string>
     <string name="play_video">播放 %1$s</string>

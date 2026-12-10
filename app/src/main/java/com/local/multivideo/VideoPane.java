@@ -2,18 +2,25 @@ package com.local.multivideo;
 
 import static com.local.multivideo.PlayerTheme.*;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.TextUtils;
+import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityManager;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.SeekBar;
@@ -24,6 +31,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -33,9 +41,28 @@ import java.util.function.Consumer;
 
 @UnstableApi
 final class VideoPane {
+    interface StageCallbacks {
+        void onBringToFront(VideoPane pane);
+        void onVideoAspectChanged(VideoPane pane, float aspectRatio);
+        void onDragStart(VideoPane pane);
+        void onDragBy(VideoPane pane, float dx, float dy);
+        void onDragEnd(VideoPane pane);
+        void onPinchStart(VideoPane pane);
+        void onPinchScale(VideoPane pane, float scaleFactor, float focusRawX, float focusRawY);
+        void onPinchEnd(VideoPane pane);
+        void onCornerResizeStart(VideoPane pane);
+        void onCornerResizeTo(VideoPane pane, float targetWidth);
+        void onCornerResizeEnd(VideoPane pane);
+        void onToggleMaximize(VideoPane pane);
+    }
+
     private static final int SEEK_STEPS = 1000;
     private static final int MAX_VOLUME = 100;
     private static final int OVERLAY_TIMEOUT_MS = 4000;
+    private static final float DEFAULT_ASPECT_RATIO = 16f / 9f;
+    private static final float MIN_ASPECT_RATIO = 0.2f;
+    private static final float MAX_ASPECT_RATIO = 5f;
+    private static final int CORNER_RADIUS_DP = 10;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     static final AudioAttributes MEDIA_AUDIO = new AudioAttributes.Builder()
@@ -44,19 +71,41 @@ final class VideoPane {
             .build();
 
     final Uri uri;
-    final LinearLayout view;
+    final FrameLayout view;
+
+    float aspectRatio = DEFAULT_ASPECT_RATIO;
+    boolean aspectResolved;
+    boolean placed;
+    boolean userAdjusted;
+    int slotIndex = -1;
+    int slotTotal;
+    float x;
+    float y;
+    float width;
+    boolean maximized;
+    float restoreX;
+    float restoreY;
+    float restoreWidth;
+    boolean hasSavedRatios;
+    float savedXRatio;
+    float savedYRatio;
+    float savedWidthRatio;
 
     private final Context context;
     private final String name;
     private final Runnable playbackChanged;
+    private final StageCallbacks stageCallbacks;
     private final int titleHeight;
     private final int controlHeight;
+    private final int resizeHandleSize;
+    private final int touchSlop;
+    private final Drawable idleBorder;
+    private final Drawable activeBorder;
     private final LinearLayout header;
-    private final LinearLayout rail;
     private final LinearLayout controls;
-    private final FrameLayout picture;
     private final FrameLayout floatingClose;
-    private final View pictureTap;
+    private final View gestureLayer;
+    private final ImageView resizeHandle;
     private final PlayerView surface;
     private final SeekBar progress;
     private final ImageButton playButton;
@@ -75,68 +124,85 @@ final class VideoPane {
     private boolean focusSuspended;
     private boolean pausedForFocus;
     private boolean scrubbing;
+    private boolean interacting;
     private boolean showControls;
     private boolean showTitle;
     private boolean overlayVisible;
     private PopupWindow volumePopup;
 
-    VideoPane(Context context, Uri uri, String name, boolean compact, boolean sideControls,
+    @SuppressLint("ClickableViewAccessibility")
+    VideoPane(Context context, Uri uri, String name, boolean compact,
               boolean showControls, boolean showTitle,
-              Runnable playbackChanged, Consumer<VideoPane> remove) {
+              Runnable playbackChanged, Consumer<VideoPane> remove,
+              StageCallbacks stageCallbacks) {
         this.context = context;
         this.uri = uri;
         this.name = name;
         this.playbackChanged = playbackChanged;
+        this.stageCallbacks = stageCallbacks;
 
-        view = column(context);
-        view.setBackground(shape(context, PANEL, 14, BORDER));
+        titleHeight = dp(context, compact ? 30 : 34);
+        controlHeight = dp(context, compact ? 34 : 40);
+        resizeHandleSize = dp(context, compact ? 30 : 34);
+        touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        idleBorder = borderStroke(context, CORNER_RADIUS_DP, BORDER, 1);
+        activeBorder = borderStroke(context, CORNER_RADIUS_DP, ACCENT, 2);
+
+        view = new FrameLayout(context);
+        view.setBackground(shape(context, VIDEO, CORNER_RADIUS_DP, 0));
         view.setClipToOutline(true);
-        titleHeight = dp(context, compact ? 32 : 40);
-        controlHeight = dp(context, compact ? 38 : 48);
+        view.setForeground(idleBorder);
 
-        header = row(context);
-        header.setPadding(dp(context, 10), 0, 0, 0);
-        TextView title = text(context, 13, FOREGROUND);
-        title.setSingleLine();
-        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        title.setText(name);
-        header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
-        closeButton = iconButton(context, Symbol.CLOSE, SECONDARY);
-        closeButton.setContentDescription(context.getString(R.string.remove_video, name));
-        closeButton.setOnClickListener(clicked -> remove.accept(this));
+        surface = (PlayerView) LayoutInflater.from(context).inflate(R.layout.video_surface, view, false);
+        view.addView(surface, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        picture = new FrameLayout(context);
-        picture.setBackgroundColor(VIDEO);
-        surface = (PlayerView) LayoutInflater.from(context).inflate(R.layout.video_surface, picture, false);
-        picture.addView(surface);
-        pictureTap = new View(context);
-        pictureTap.setFocusable(true);
-        pictureTap.setOnClickListener(clicked -> setOverlayVisible(!overlayVisible));
-        picture.addView(pictureTap, new FrameLayout.LayoutParams(MATCH, MATCH));
+        gestureLayer = new View(context);
+        gestureLayer.setFocusable(true);
+        attachCanvasGestures(gestureLayer);
+        view.addView(gestureLayer, new FrameLayout.LayoutParams(MATCH, MATCH));
+
         message = text(context, 12, FOREGROUND);
         message.setGravity(Gravity.CENTER);
         message.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 4));
         message.setBackground(shape(context, 0xe6222c2e, 8, 0));
         message.setVisibility(View.GONE);
         FrameLayout.LayoutParams messageLayout = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER);
-        messageLayout.setMargins(dp(context, 5), 0, dp(context, 5), 0);
-        picture.addView(message, messageLayout);
+        messageLayout.setMargins(dp(context, 6), 0, dp(context, 6), 0);
+        view.addView(message, messageLayout);
+
+        header = row(context);
+        header.setBackgroundColor(0xb8111719);
+        header.setPadding(dp(context, 10), 0, 0, 0);
+        TextView title = text(context, 12, FOREGROUND);
+        title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        title.setText(name);
+        attachHeaderDrag(title);
+        header.addView(title, new LinearLayout.LayoutParams(0, MATCH, 1));
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        closeButton = iconButton(context, Symbol.CLOSE, FOREGROUND);
+        closeButton.setContentDescription(context.getString(R.string.remove_video, name));
+        closeButton.setOnClickListener(clicked -> remove.accept(this));
+        view.addView(header, new FrameLayout.LayoutParams(MATCH, titleHeight, Gravity.TOP));
 
         floatingClose = new FrameLayout(context);
-        floatingClose.setBackground(shape(context, 0xf01c2527, 10, 0));
+        floatingClose.setBackground(shape(context, 0xd8111719, 8, 0));
         FrameLayout.LayoutParams closeLayout = new FrameLayout.LayoutParams(
-                controlHeight, controlHeight, Gravity.TOP | Gravity.END);
-        closeLayout.topMargin = dp(context, 6);
-        closeLayout.setMarginEnd(dp(context, 6));
-        picture.addView(floatingClose, closeLayout);
+                titleHeight, titleHeight, Gravity.TOP | Gravity.END);
+        closeLayout.topMargin = dp(context, 4);
+        closeLayout.setMarginEnd(dp(context, 4));
+        view.addView(floatingClose, closeLayout);
 
         controls = row(context);
+        controls.setBackgroundColor(0xc8111719);
+        controls.setPadding(0, 0, resizeHandleSize, 0);
         playButton = iconButton(context, Symbol.PLAY, ACCENT);
         playButton.setOnClickListener(clicked -> {
+            stageCallbacks.onBringToFront(this);
             setPlaying(!isPlayRequested());
             scheduleOverlayHide();
         });
-        controls.addView(playButton);
+        controls.addView(playButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
 
         progress = slider(SEEK_STEPS, R.string.seek_video);
         progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -154,6 +220,7 @@ final class VideoPane {
 
             @Override
             public void onStartTrackingTouch(SeekBar bar) {
+                stageCallbacks.onBringToFront(VideoPane.this);
                 scrubbing = true;
                 scheduleOverlayHide();
                 updateProgress();
@@ -167,24 +234,303 @@ final class VideoPane {
                 scheduleOverlayHide();
             }
         });
+        controls.addView(progress, new LinearLayout.LayoutParams(0, MATCH, 1));
 
         audioButton = iconButton(context, Symbol.SOUND, ACCENT);
-        audioButton.setOnClickListener(clicked -> showVolumePopup());
-        controls.addView(audioButton);
+        audioButton.setOnClickListener(clicked -> {
+            stageCallbacks.onBringToFront(this);
+            showVolumePopup();
+        });
+        controls.addView(audioButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
+        view.addView(controls, new FrameLayout.LayoutParams(MATCH, controlHeight, Gravity.BOTTOM));
 
-        rail = sideControls ? column(context) : null;
-        if (sideControls) {
-            LinearLayout body = row(context);
-            body.addView(picture, new LinearLayout.LayoutParams(0, MATCH, 1));
-            body.addView(rail, new LinearLayout.LayoutParams(dp(context, 112), MATCH));
-            view.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        } else {
-            view.addView(picture, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        }
+        resizeHandle = new ImageView(context);
+        resizeHandle.setScaleType(ImageView.ScaleType.CENTER);
+        resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, FOREGROUND));
+        resizeHandle.setBackgroundColor(0x66111719);
+        resizeHandle.setAlpha(0.75f);
+        resizeHandle.setContentDescription(context.getString(R.string.resize_video, name));
+        attachCornerResize(resizeHandle);
+        view.addView(resizeHandle, new FrameLayout.LayoutParams(
+                resizeHandleSize, resizeHandleSize, Gravity.BOTTOM | Gravity.END));
 
         setDisplaySettings(showControls, showTitle);
         updateControls();
         updateAudioButton();
+    }
+
+    float height() {
+        return width / aspectRatio;
+    }
+
+    float right() {
+        return x + width;
+    }
+
+    float bottom() {
+        return y + height();
+    }
+
+    void applyBounds(float newX, float newY, float newWidth) {
+        x = newX;
+        y = newY;
+        width = newWidth;
+        placed = true;
+        int pixelW = Math.max(1, Math.round(newWidth));
+        int pixelH = Math.max(1, Math.round(newWidth / aspectRatio));
+        ViewGroup.LayoutParams current = view.getLayoutParams();
+        if (!(current instanceof FrameLayout.LayoutParams lp)) {
+            view.setLayoutParams(new FrameLayout.LayoutParams(pixelW, pixelH));
+        } else if (lp.width != pixelW || lp.height != pixelH) {
+            lp.width = pixelW;
+            lp.height = pixelH;
+            view.setLayoutParams(lp);
+        }
+        view.setTranslationX(newX);
+        view.setTranslationY(newY);
+    }
+
+    void captureRatios(int stageWidth, int stageHeight) {
+        if (!placed || stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        savedXRatio = x / stageWidth;
+        savedYRatio = y / stageHeight;
+        savedWidthRatio = width / stageWidth;
+        hasSavedRatios = true;
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void attachCanvasGestures(View target) {
+        final float[] downRaw = new float[2];
+        final float[] lastRaw = new float[2];
+        final boolean[] dragging = new boolean[1];
+        final boolean[] scaling = new boolean[1];
+        final int[] location = new int[2];
+
+        ScaleGestureDetector scaleDetector = new ScaleGestureDetector(context,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScaleBegin(ScaleGestureDetector detector) {
+                        if (dragging[0]) {
+                            dragging[0] = false;
+                            stageCallbacks.onDragEnd(VideoPane.this);
+                        }
+                        scaling[0] = true;
+                        setInteracting(true);
+                        stageCallbacks.onPinchStart(VideoPane.this);
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onScale(ScaleGestureDetector detector) {
+                        float factor = detector.getScaleFactor();
+                        if (Float.isNaN(factor) || Float.isInfinite(factor) || factor <= 0f) {
+                            return false;
+                        }
+                        view.getLocationOnScreen(location);
+                        float focusRawX = location[0] + detector.getFocusX();
+                        float focusRawY = location[1] + detector.getFocusY();
+                        stageCallbacks.onPinchScale(VideoPane.this, factor, focusRawX, focusRawY);
+                        return true;
+                    }
+
+                    @Override
+                    public void onScaleEnd(ScaleGestureDetector detector) {
+                        stageCallbacks.onPinchEnd(VideoPane.this);
+                    }
+                });
+        scaleDetector.setQuickScaleEnabled(false);
+
+        GestureDetector tapDetector = new GestureDetector(context,
+                new GestureDetector.SimpleOnGestureListener() {
+                    @Override
+                    public boolean onDown(MotionEvent e) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onSingleTapConfirmed(MotionEvent e) {
+                        if (!showControls || !showTitle) {
+                            setOverlayVisible(!overlayVisible);
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onDoubleTap(MotionEvent e) {
+                        stageCallbacks.onToggleMaximize(VideoPane.this);
+                        return true;
+                    }
+                });
+
+        target.setOnTouchListener((v, event) -> {
+            scaleDetector.onTouchEvent(event);
+            boolean inScale = scaling[0] || scaleDetector.isInProgress();
+            if (!inScale) {
+                tapDetector.onTouchEvent(event);
+            }
+
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    stageCallbacks.onBringToFront(this);
+                    downRaw[0] = lastRaw[0] = event.getRawX();
+                    downRaw[1] = lastRaw[1] = event.getRawY();
+                    dragging[0] = false;
+                    scaling[0] = false;
+                    return true;
+                }
+                case MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (dragging[0]) {
+                        dragging[0] = false;
+                        stageCallbacks.onDragEnd(this);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    if (!scaling[0] && !scaleDetector.isInProgress() && event.getPointerCount() == 1) {
+                        float rawX = event.getRawX();
+                        float rawY = event.getRawY();
+                        if (!dragging[0]) {
+                            if (Math.hypot(rawX - downRaw[0], rawY - downRaw[1]) > touchSlop) {
+                                dragging[0] = true;
+                                setInteracting(true);
+                                stageCallbacks.onDragStart(this);
+                                stageCallbacks.onDragBy(this, rawX - downRaw[0], rawY - downRaw[1]);
+                                lastRaw[0] = rawX;
+                                lastRaw[1] = rawY;
+                            }
+                        } else {
+                            stageCallbacks.onDragBy(this, rawX - lastRaw[0], rawY - lastRaw[1]);
+                            lastRaw[0] = rawX;
+                            lastRaw[1] = rawY;
+                        }
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging[0]) {
+                        dragging[0] = false;
+                        stageCallbacks.onDragEnd(this);
+                    }
+                    scaling[0] = false;
+                    setInteracting(false);
+                    return true;
+                }
+            }
+            return true;
+        });
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void attachHeaderDrag(View target) {
+        final float[] downRaw = new float[2];
+        final float[] lastRaw = new float[2];
+        final boolean[] dragging = new boolean[1];
+
+        GestureDetector headerTap = new GestureDetector(context,
+                new GestureDetector.SimpleOnGestureListener() {
+                    @Override
+                    public boolean onDown(MotionEvent e) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onDoubleTap(MotionEvent e) {
+                        stageCallbacks.onToggleMaximize(VideoPane.this);
+                        return true;
+                    }
+                });
+
+        target.setOnTouchListener((v, event) -> {
+            headerTap.onTouchEvent(event);
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    stageCallbacks.onBringToFront(this);
+                    downRaw[0] = lastRaw[0] = event.getRawX();
+                    downRaw[1] = lastRaw[1] = event.getRawY();
+                    dragging[0] = false;
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    if (event.getPointerCount() == 1) {
+                        float rawX = event.getRawX();
+                        float rawY = event.getRawY();
+                        if (!dragging[0]) {
+                            if (Math.hypot(rawX - downRaw[0], rawY - downRaw[1]) > touchSlop) {
+                                dragging[0] = true;
+                                setInteracting(true);
+                                stageCallbacks.onDragStart(this);
+                                stageCallbacks.onDragBy(this, rawX - downRaw[0], rawY - downRaw[1]);
+                                lastRaw[0] = rawX;
+                                lastRaw[1] = rawY;
+                            }
+                        } else {
+                            stageCallbacks.onDragBy(this, rawX - lastRaw[0], rawY - lastRaw[1]);
+                            lastRaw[0] = rawX;
+                            lastRaw[1] = rawY;
+                        }
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging[0]) {
+                        dragging[0] = false;
+                        stageCallbacks.onDragEnd(this);
+                    }
+                    setInteracting(false);
+                    return true;
+                }
+            }
+            return true;
+        });
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void attachCornerResize(View handle) {
+        final float[] startState = new float[3]; // downRawX, downRawY, startWidth
+        handle.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    stageCallbacks.onBringToFront(this);
+                    startState[0] = event.getRawX();
+                    startState[1] = event.getRawY();
+                    startState[2] = width;
+                    setInteracting(true);
+                    handle.setAlpha(1f);
+                    stageCallbacks.onCornerResizeStart(this);
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    float dx = event.getRawX() - startState[0];
+                    float dy = event.getRawY() - startState[1];
+                    float ar = aspectRatio;
+                    float deltaW = (dx * ar * ar + dy * ar) / (ar * ar + 1f);
+                    stageCallbacks.onCornerResizeTo(this, startState[2] + deltaW);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    stageCallbacks.onCornerResizeEnd(this);
+                    handle.setAlpha(0.75f);
+                    setInteracting(false);
+                    return true;
+                }
+            }
+            return true;
+        });
+    }
+
+    private void setInteracting(boolean active) {
+        if (interacting == active) {
+            return;
+        }
+        interacting = active;
+        view.setForeground(active ? activeBorder : idleBorder);
+        if (active) {
+            view.removeCallbacks(hideOverlay);
+        } else {
+            scheduleOverlayHide();
+        }
     }
 
     void setDisplaySettings(boolean showControls, boolean showTitle) {
@@ -194,48 +540,14 @@ final class VideoPane {
         this.showControls = showControls;
         this.showTitle = showTitle;
 
-        detach(header);
         detach(closeButton);
-        detach(controls);
-        detach(progress);
-        boolean dockInRail = rail != null && showControls;
-        if (rail != null) {
-            rail.setVisibility(dockInRail ? View.VISIBLE : View.GONE);
-        }
-        LinearLayout titleParent = dockInRail ? rail : view;
-        titleParent.addView(header, 0, new LinearLayout.LayoutParams(MATCH, titleHeight));
         header.setVisibility(showTitle ? View.VISIBLE : View.GONE);
         if (showTitle) {
-            header.addView(closeButton, new LinearLayout.LayoutParams(
-                    dockInRail ? dp(context, 32) : controlHeight, MATCH));
+            header.addView(closeButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
         } else {
             floatingClose.addView(closeButton, new FrameLayout.LayoutParams(MATCH, MATCH));
         }
-
-        playButton.setLayoutParams(controlButtonLayout(dockInRail));
-        audioButton.setLayoutParams(controlButtonLayout(dockInRail));
-        controls.setBackground(showControls ? null : shape(context, 0xf01c2527, 10, 0));
-        if (dockInRail) {
-            rail.addView(progress, new LinearLayout.LayoutParams(MATCH, 0, 1));
-            rail.addView(controls, new LinearLayout.LayoutParams(MATCH, controlHeight));
-        } else {
-            controls.addView(progress, 1, new LinearLayout.LayoutParams(0, MATCH, 1));
-            if (showControls) {
-                view.addView(controls, new LinearLayout.LayoutParams(MATCH, controlHeight));
-            } else {
-                FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(MATCH, controlHeight, Gravity.BOTTOM);
-                int margin = dp(context, 6);
-                layout.setMargins(margin, 0, margin, margin);
-                picture.addView(controls, layout);
-            }
-        }
-        pictureTap.setVisibility(showControls && showTitle ? View.GONE : View.VISIBLE);
         setOverlayVisible(false);
-    }
-
-    private LinearLayout.LayoutParams controlButtonLayout(boolean dockInRail) {
-        return dockInRail ? new LinearLayout.LayoutParams(0, MATCH, 1)
-                : new LinearLayout.LayoutParams(controlHeight, MATCH);
     }
 
     private static void detach(View child) {
@@ -248,7 +560,7 @@ final class VideoPane {
         overlayVisible = visible;
         controls.setVisibility(showControls || visible ? View.VISIBLE : View.GONE);
         floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
-        pictureTap.setContentDescription(context.getString(
+        gestureLayer.setContentDescription(context.getString(
                 visible ? R.string.dismiss_controls : R.string.reveal_controls, name));
         updateProgress();
         scheduleOverlayHide();
@@ -256,7 +568,7 @@ final class VideoPane {
 
     private void scheduleOverlayHide() {
         view.removeCallbacks(hideOverlay);
-        if (overlayVisible && !scrubbing && volumePopup == null) {
+        if (overlayVisible && !scrubbing && !interacting && volumePopup == null) {
             AccessibilityManager accessibility = context.getSystemService(AccessibilityManager.class);
             int timeout = accessibility.getRecommendedTimeoutMillis(OVERLAY_TIMEOUT_MS,
                     AccessibilityManager.FLAG_CONTENT_CONTROLS | AccessibilityManager.FLAG_CONTENT_ICONS);
@@ -349,6 +661,11 @@ final class VideoPane {
                 updateControls();
                 playbackChanged.run();
             }
+
+            @Override
+            public void onVideoSizeChanged(VideoSize videoSize) {
+                updateVideoAspectRatio(videoSize);
+            }
         });
         surface.setPlayer(player);
         player.setMediaItem(MediaItem.fromUri(uri), position);
@@ -357,11 +674,37 @@ final class VideoPane {
         updateControls();
     }
 
+    private void updateVideoAspectRatio(VideoSize videoSize) {
+        if (videoSize == null || videoSize.width <= 0 || videoSize.height <= 0) {
+            return;
+        }
+        int rawW = videoSize.width;
+        int rawH = videoSize.height;
+        int rotation = ((videoSize.unappliedRotationDegrees % 360) + 360) % 360;
+        if (rotation == 90 || rotation == 270) {
+            int swap = rawW;
+            rawW = rawH;
+            rawH = swap;
+        }
+        float pixelRatio = videoSize.pixelWidthHeightRatio > 0f ? videoSize.pixelWidthHeightRatio : 1f;
+        float resolved = (rawW * pixelRatio) / rawH;
+        if (Float.isNaN(resolved) || Float.isInfinite(resolved)) {
+            return;
+        }
+        resolved = Math.max(MIN_ASPECT_RATIO, Math.min(resolved, MAX_ASPECT_RATIO));
+        if (!aspectResolved || Math.abs(resolved - aspectRatio) > 0.005f) {
+            aspectRatio = resolved;
+            aspectResolved = true;
+            stageCallbacks.onVideoAspectChanged(this, resolved);
+        }
+    }
+
     void stop() {
         if (volumePopup != null) {
             volumePopup.dismiss();
         }
         setOverlayVisible(false);
+        setInteracting(false);
         if (player == null) {
             return;
         }
@@ -441,7 +784,8 @@ final class VideoPane {
         }
     }
 
-    Bundle save() {
+    Bundle save(int stageWidth, int stageHeight) {
+        captureRatios(stageWidth, stageHeight);
         Bundle state = new Bundle();
         state.putParcelable("uri", uri);
         state.putString("name", name);
@@ -449,6 +793,15 @@ final class VideoPane {
         state.putBoolean("play", player == null ? playWhenStarted : isPlayRequested());
         state.putBoolean("audible", audible);
         state.putInt("volume", volumePercent);
+        state.putFloat("aspectRatio", aspectRatio);
+        state.putBoolean("aspectResolved", aspectResolved);
+        state.putBoolean("userAdjusted", userAdjusted);
+        state.putBoolean("hasSavedRatios", hasSavedRatios);
+        if (hasSavedRatios) {
+            state.putFloat("xRatio", savedXRatio);
+            state.putFloat("yRatio", savedYRatio);
+            state.putFloat("widthRatio", savedWidthRatio);
+        }
         return state;
     }
 
@@ -458,6 +811,18 @@ final class VideoPane {
         volumePercent = Math.max(1, Math.min(state.getInt("volume", MAX_VOLUME), MAX_VOLUME));
         setAudible(state.getBoolean("audible", wasAudible));
         audioButton.setStateDescription(volumeText());
+        float savedAspect = state.getFloat("aspectRatio", DEFAULT_ASPECT_RATIO);
+        if (savedAspect >= MIN_ASPECT_RATIO && savedAspect <= MAX_ASPECT_RATIO) {
+            aspectRatio = savedAspect;
+        }
+        aspectResolved = state.getBoolean("aspectResolved", false);
+        userAdjusted = state.getBoolean("userAdjusted", false);
+        hasSavedRatios = state.getBoolean("hasSavedRatios", false);
+        if (hasSavedRatios) {
+            savedXRatio = state.getFloat("xRatio", 0f);
+            savedYRatio = state.getFloat("yRatio", 0f);
+            savedWidthRatio = state.getFloat("widthRatio", 0.5f);
+        }
     }
 
     void updateProgress() {

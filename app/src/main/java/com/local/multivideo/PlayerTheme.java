@@ -65,6 +65,14 @@ final class PlayerTheme {
         return drawable;
     }
 
+    static GradientDrawable borderStroke(Context context, int radius, int border, int widthDp) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(0x00000000);
+        drawable.setCornerRadius(dp(context, radius));
+        drawable.setStroke(dp(context, widthDp), border);
+        return drawable;
+    }
+
     static Button button(Context context, int label, boolean primary) {
         Button button = new Button(context);
         button.setText(label);
@@ -105,7 +113,7 @@ final class PlayerTheme {
         return popup;
     }
 
-    enum Symbol { PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY }
+    enum Symbol { PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE }
 
     static final class ControlIcon extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -160,6 +168,7 @@ final class PlayerTheme {
                     }
                 }
                 case CLOSE -> {
+                    paint.setStyle(Paint.Style.STROKE);
                     canvas.drawLine(7, 7, 17, 17, paint);
                     canvas.drawLine(17, 7, 7, 17, paint);
                 }
@@ -170,6 +179,11 @@ final class PlayerTheme {
                     path.lineTo(5, 11);
                     path.lineTo(10, 11);
                     canvas.drawPath(path, paint);
+                }
+                case RESIZE -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(19, 9, 9, 19, paint);
+                    canvas.drawLine(19, 15, 15, 19, paint);
                 }
             }
             canvas.restore();
