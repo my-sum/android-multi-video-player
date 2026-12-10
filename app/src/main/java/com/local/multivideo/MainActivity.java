@@ -2,14 +2,18 @@ package com.local.multivideo;
 
 import static com.local.multivideo.PlayerTheme.*;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Insets;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -18,13 +22,17 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
-import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
@@ -44,9 +52,11 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     private static final int PICK_VIDEOS = 1;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final String SHOW_TOOLBAR = "show_toolbar";
     private static final String SHOW_CONTROLS = "show_controls";
     private static final String SHOW_TITLES = "show_titles";
     private static final String SNAP_TO_EDGES = "snap_to_edges";
+    private static final String ALWAYS_SHOW_RESIZE = "always_show_resize";
 
     private final List<VideoPane> panes = new ArrayList<>(CAPACITY);
     private final int[] stageScreenLocation = new int[2];
@@ -61,17 +71,21 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         }
     };
 
-    private LinearLayout root;
+    private FrameLayout root;
     private FrameLayout stage;
+    private SnapGuideView snapGuide;
     private LinearLayout empty;
-    private LinearLayout footer;
-    private TextView count;
+    private LinearLayout floatingToolbar;
     private Button add;
+    private ImageButton displayButton;
+    private ImageButton revealPill;
     private SharedPreferences displayPreferences;
     private PopupWindow displayMenu;
+    private boolean showToolbar;
     private boolean showControls;
     private boolean showTitles;
     private boolean snapToEdges;
+    private boolean alwaysShowResize;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
     private boolean audioFocusRequested;
@@ -80,8 +94,14 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     private boolean started;
     private boolean landscape;
     private boolean compact;
-    private boolean wideToolbar;
 
+    private int safeLeft;
+    private int safeTop;
+    private int safeRight;
+    private int safeBottom;
+    private int toolbarHeight;
+    private int revealPillSize;
+    private boolean revealPillDragged;
     private int stageWidth;
     private int stageHeight;
     private float dragRawX;
@@ -93,10 +113,17 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        WindowManager.LayoutParams winParams = getWindow().getAttributes();
+        winParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        getWindow().setAttributes(winParams);
+        getWindow().setDecorFitsSystemWindows(false);
+
         displayPreferences = getSharedPreferences("display", MODE_PRIVATE);
+        showToolbar = displayPreferences.getBoolean(SHOW_TOOLBAR, true);
         showControls = displayPreferences.getBoolean(SHOW_CONTROLS, true);
         showTitles = displayPreferences.getBoolean(SHOW_TITLES, true);
         snapToEdges = displayPreferences.getBoolean(SNAP_TO_EDGES, true);
+        alwaysShowResize = displayPreferences.getBoolean(ALWAYS_SHOW_RESIZE, false);
         audioManager = getSystemService(AudioManager.class);
         // Share one focus request across all of the app's audio tracks.
         audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -107,7 +134,6 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         Configuration config = getResources().getConfiguration();
         landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE;
         compact = config.screenHeightDp < 480;
-        wideToolbar = landscape && config.screenWidthDp >= 560;
         buildScreen();
         if (state != null) {
             restorePanes(state);
@@ -130,6 +156,15 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     protected void onResume() {
         super.onResume();
         updateAudioFocus();
+        applyImmersiveSystemBars();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersiveSystemBars();
+        }
     }
 
     @Override
@@ -175,47 +210,32 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private void buildScreen() {
         int gap = dp(this, compact ? 8 : 12);
-        int horizontal = dp(this, compact ? 12 : 14);
-        int actionHeight = dp(this, compact ? 38 : 46);
-        root = column(this);
+        int actionHeight = dp(this, compact ? 40 : 46);
+        toolbarHeight = dp(this, compact ? 40 : 44);
+        revealPillSize = dp(this, 38);
+
+        root = new FrameLayout(this);
         root.setBackgroundColor(BACKGROUND);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(safe.left + horizontal, safe.top + gap, safe.right + horizontal, safe.bottom + gap);
+            safeLeft = safe.left;
+            safeTop = safe.top;
+            safeRight = safe.right;
+            safeBottom = safe.bottom;
+            updateChromeInsets();
             return insets;
         });
 
-        LinearLayout header = row(this);
-        int logoSize = dp(this, compact ? 30 : 36);
-        LinearLayout.LayoutParams logoLayout = new LinearLayout.LayoutParams(logoSize, logoSize);
-        logoLayout.setMarginEnd(dp(this, 10));
-        header.addView(logo(), logoLayout);
-        TextView title = text(this, 19, FOREGROUND);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setText(R.string.app_name);
-        title.setAccessibilityHeading(true);
-        title.setMaxLines(compact ? 1 : 2);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
-        Button display = button(this, R.string.display_settings, false);
-        display.setOnClickListener(this::showDisplayMenu);
-        LinearLayout.LayoutParams displayLayout = new LinearLayout.LayoutParams(WRAP, MATCH);
-        displayLayout.setMarginEnd(gap);
-        header.addView(display, displayLayout);
-        add = button(this, R.string.add_videos, true);
-        add.setOnClickListener(view -> openVideoPicker());
-        header.addView(add, new LinearLayout.LayoutParams(WRAP, MATCH));
-        LinearLayout.LayoutParams headerLayout = new LinearLayout.LayoutParams(MATCH, actionHeight);
-        headerLayout.bottomMargin = gap;
-        root.addView(header, headerLayout);
-
-        empty = createEmptyState(actionHeight, gap);
-        root.addView(empty, new LinearLayout.LayoutParams(MATCH, 0, 1));
-
         stage = new FrameLayout(this);
         stage.setClipChildren(true);
+        stage.setOnClickListener(view -> {
+            if (!panes.isEmpty()) {
+                setToolbarVisible(!showToolbar);
+            }
+        });
         stage.addOnLayoutChangeListener((view, left, top, right, bottom,
                                          oldLeft, oldTop, oldRight, oldBottom) -> {
             int newW = right - left;
@@ -232,63 +252,267 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
                 }
                 stageWidth = newW;
                 stageHeight = newH;
+                if (!revealPillDragged) {
+                    positionRevealPillDefault();
+                } else {
+                    clampRevealPill();
+                }
                 stage.post(this::syncStageLayout);
             }
         });
-        root.addView(stage, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        root.addView(stage, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        footer = row(this);
-        Button playAll = button(this, R.string.play_all, false);
-        playAll.setOnClickListener(view -> setAllPlaying(true));
-        footer.addView(playAll, new LinearLayout.LayoutParams(0, MATCH, 1));
-        Button pauseAll = button(this, R.string.pause_all, false);
-        pauseAll.setOnClickListener(view -> setAllPlaying(false));
-        LinearLayout.LayoutParams pauseLayout = new LinearLayout.LayoutParams(0, MATCH, 1);
-        pauseLayout.setMarginStart(gap);
-        footer.addView(pauseAll, pauseLayout);
-        count = text(this, 13, SECONDARY);
-        count.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams countLayout = new LinearLayout.LayoutParams(dp(this, 46), MATCH);
-        countLayout.setMarginStart(gap);
-        footer.addView(count, countLayout);
-        if (wideToolbar) {
-            LinearLayout.LayoutParams toolsLayout = new LinearLayout.LayoutParams(dp(this, 226), MATCH);
-            toolsLayout.setMarginStart(gap);
-            header.addView(footer, toolsLayout);
-        } else {
-            LinearLayout.LayoutParams footerLayout = new LinearLayout.LayoutParams(MATCH, actionHeight);
-            footerLayout.topMargin = gap;
-            root.addView(footer, footerLayout);
-        }
+        snapGuide = new SnapGuideView(this);
+        root.addView(snapGuide, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        empty = createEmptyState(actionHeight, gap);
+        root.addView(empty, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        floatingToolbar = buildFloatingToolbar();
+        FrameLayout.LayoutParams toolbarLayout = new FrameLayout.LayoutParams(
+                WRAP, toolbarHeight, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        root.addView(floatingToolbar, toolbarLayout);
+
+        revealPill = buildRevealPill();
+        root.addView(revealPill, new FrameLayout.LayoutParams(revealPillSize, revealPillSize));
 
         setContentView(root);
         root.requestApplyInsets();
     }
 
+    private LinearLayout buildFloatingToolbar() {
+        LinearLayout bar = row(this);
+        bar.setBackground(shape(this, PANEL_TRANSLUCENT, 22, BORDER));
+        bar.setElevation(dp(this, 8));
+        bar.setPadding(dp(this, 6), dp(this, 4), dp(this, 6), dp(this, 4));
+
+        int btnSize = dp(this, compact ? 32 : 36);
+        int pillBtnHeight = dp(this, compact ? 30 : 34);
+
+        add = button(this, R.string.add_videos, true);
+        add.setPadding(dp(this, 12), 0, dp(this, 12), 0);
+        add.setOnClickListener(view -> openVideoPicker());
+        bar.addView(add, new LinearLayout.LayoutParams(WRAP, pillBtnHeight));
+
+        View sep = divider(this);
+        LinearLayout.LayoutParams sepLayout = new LinearLayout.LayoutParams(dp(this, 1), dp(this, 20));
+        sepLayout.setMarginStart(dp(this, 6));
+        sepLayout.setMarginEnd(dp(this, 4));
+        bar.addView(sep, sepLayout);
+
+        ImageButton playAll = iconButton(this, Symbol.PLAY, FOREGROUND);
+        playAll.setContentDescription(getString(R.string.play_all));
+        playAll.setTooltipText(getString(R.string.play_all));
+        playAll.setOnClickListener(view -> setAllPlaying(true));
+        bar.addView(playAll, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        ImageButton pauseAll = iconButton(this, Symbol.PAUSE, FOREGROUND);
+        pauseAll.setContentDescription(getString(R.string.pause_all));
+        pauseAll.setTooltipText(getString(R.string.pause_all));
+        pauseAll.setOnClickListener(view -> setAllPlaying(false));
+        bar.addView(pauseAll, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        displayButton = iconButton(this, Symbol.SETTINGS, FOREGROUND);
+        displayButton.setContentDescription(getString(R.string.display_settings));
+        displayButton.setTooltipText(getString(R.string.display_settings));
+        displayButton.setOnClickListener(this::showDisplayMenu);
+        bar.addView(displayButton, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        ImageButton hideBar = iconButton(this, Symbol.HIDE_BAR, SECONDARY);
+        hideBar.setContentDescription(getString(R.string.hide_toolbar));
+        hideBar.setTooltipText(getString(R.string.hide_toolbar));
+        hideBar.setOnClickListener(view -> setToolbarVisible(false));
+        bar.addView(hideBar, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        return bar;
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private ImageButton buildRevealPill() {
+        ImageButton pill = iconButton(this, Symbol.SHOW_BAR, FOREGROUND);
+        pill.setBackground(shape(this, 0x88161f22, 19, 0x773d4f54));
+        pill.setElevation(dp(this, 6));
+        pill.setAlpha(0.65f);
+        pill.setContentDescription(getString(R.string.reveal_toolbar));
+        pill.setTooltipText(getString(R.string.reveal_toolbar));
+
+        int touchSlop = ViewConfiguration.get(this).getScaledTouchSlop();
+        final float[] dragState = new float[4]; // downRawX, downRawY, startTransX, startTransY
+        final boolean[] dragging = new boolean[1];
+        pill.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    dragState[0] = event.getRawX();
+                    dragState[1] = event.getRawY();
+                    dragState[2] = v.getTranslationX();
+                    dragState[3] = v.getTranslationY();
+                    dragging[0] = false;
+                    v.setAlpha(1f);
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    float dx = event.getRawX() - dragState[0];
+                    float dy = event.getRawY() - dragState[1];
+                    if (!dragging[0] && Math.hypot(dx, dy) > touchSlop) {
+                        dragging[0] = true;
+                    }
+                    if (dragging[0]) {
+                        float maxX = Math.max(0f, stageWidth - revealPillSize);
+                        float maxY = Math.max(0f, stageHeight - revealPillSize);
+                        v.setTranslationX(clamp(dragState[2] + dx, 0f, maxX));
+                        v.setTranslationY(clamp(dragState[3] + dy, 0f, maxY));
+                        revealPillDragged = true;
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP -> {
+                    v.setAlpha(0.65f);
+                    if (!dragging[0]) {
+                        setToolbarVisible(true);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL -> {
+                    v.setAlpha(0.65f);
+                    return true;
+                }
+            }
+            return false;
+        });
+        return pill;
+    }
+
+    private void positionRevealPillDefault() {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        int margin = dp(this, 12);
+        float x = Math.max(0f, stageWidth - revealPillSize - Math.max(margin, safeRight + dp(this, 6)));
+        float y = Math.max(margin, safeTop + dp(this, 8));
+        revealPill.setTranslationX(x);
+        revealPill.setTranslationY(Math.min(y, Math.max(0f, stageHeight - revealPillSize)));
+    }
+
+    private void clampRevealPill() {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        float maxX = Math.max(0f, stageWidth - revealPillSize);
+        float maxY = Math.max(0f, stageHeight - revealPillSize);
+        revealPill.setTranslationX(clamp(revealPill.getTranslationX(), 0f, maxX));
+        revealPill.setTranslationY(clamp(revealPill.getTranslationY(), 0f, maxY));
+    }
+
+    private void updateChromeInsets() {
+        int padH = dp(this, 18);
+        int padV = dp(this, 16);
+        empty.setPadding(safeLeft + padH, safeTop + padV, safeRight + padH, safeBottom + padV);
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) floatingToolbar.getLayoutParams();
+        int topMargin = safeTop + dp(this, 8);
+        if (lp.topMargin != topMargin) {
+            lp.topMargin = topMargin;
+            floatingToolbar.setLayoutParams(lp);
+        }
+        if (!revealPillDragged && stageWidth > 0 && stageHeight > 0) {
+            positionRevealPillDefault();
+        }
+    }
+
+    private void setToolbarVisible(boolean visible) {
+        if (showToolbar == visible) {
+            return;
+        }
+        showToolbar = visible;
+        displayPreferences.edit().putBoolean(SHOW_TOOLBAR, visible).apply();
+        updateStageChrome();
+    }
+
+    private void applyImmersiveSystemBars() {
+        WindowInsetsController controller = getWindow().getInsetsController();
+        if (controller == null) {
+            return;
+        }
+        controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        boolean immersive = !panes.isEmpty() && !showToolbar;
+        if (immersive) {
+            controller.hide(WindowInsets.Type.systemBars());
+        } else {
+            controller.show(WindowInsets.Type.systemBars());
+        }
+    }
+
     private void showDisplayMenu(View anchor) {
         LinearLayout panel = column(this);
-        panel.setPadding(dp(this, 14), dp(this, 6), dp(this, 14), dp(this, 10));
+        panel.setPadding(dp(this, 14), dp(this, 10), dp(this, 14), dp(this, 12));
 
-        Switch controls = new Switch(this);
-        controls.setText(R.string.show_controls);
-        controls.setChecked(showControls);
-        panel.addView(controls, new LinearLayout.LayoutParams(MATCH, dp(this, 46)));
+        TextView displayHeader = text(this, 11, SECONDARY);
+        displayHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        displayHeader.setText(R.string.section_display);
+        LinearLayout.LayoutParams sectionLayout = new LinearLayout.LayoutParams(MATCH, WRAP);
+        sectionLayout.bottomMargin = dp(this, 4);
+        panel.addView(displayHeader, sectionLayout);
 
-        Switch titles = new Switch(this);
-        titles.setText(R.string.show_titles);
-        titles.setChecked(showTitles);
-        panel.addView(titles, new LinearLayout.LayoutParams(MATCH, dp(this, 46)));
+        int switchHeight = dp(this, 42);
+        Switch toolbarSwitch = styledSwitch(this, R.string.show_toolbar, showToolbar);
+        panel.addView(toolbarSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
 
-        Switch snap = new Switch(this);
-        snap.setText(R.string.snap_to_edges);
-        snap.setChecked(snapToEdges);
-        panel.addView(snap, new LinearLayout.LayoutParams(MATCH, dp(this, 46)));
+        Switch controlsSwitch = styledSwitch(this, R.string.show_controls, showControls);
+        panel.addView(controlsSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
 
-        controls.setOnCheckedChangeListener((button, checked) -> applyDisplaySettings(checked, showTitles, snapToEdges));
-        titles.setOnCheckedChangeListener((button, checked) -> applyDisplaySettings(showControls, checked, snapToEdges));
-        snap.setOnCheckedChangeListener((button, checked) -> applyDisplaySettings(showControls, showTitles, checked));
+        Switch titlesSwitch = styledSwitch(this, R.string.show_titles, showTitles);
+        panel.addView(titlesSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch snapSwitch = styledSwitch(this, R.string.snap_to_edges, snapToEdges);
+        panel.addView(snapSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch resizeSwitch = styledSwitch(this, R.string.always_show_resize, alwaysShowResize);
+        panel.addView(resizeSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        toolbarSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (!checked && displayMenu != null) {
+                displayMenu.dismiss();
+            }
+            setToolbarVisible(checked);
+        });
+        controlsSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(checked, showTitles, snapToEdges, alwaysShowResize));
+        titlesSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, checked, snapToEdges, alwaysShowResize));
+        snapSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, showTitles, checked, alwaysShowResize));
+        resizeSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, showTitles, snapToEdges, checked));
 
         if (!panes.isEmpty()) {
+            View line = divider(this);
+            LinearLayout.LayoutParams divLayout = new LinearLayout.LayoutParams(MATCH, dp(this, 1));
+            divLayout.topMargin = dp(this, 6);
+            divLayout.bottomMargin = dp(this, 8);
+            panel.addView(line, divLayout);
+
+            TextView actionsHeader = text(this, 11, SECONDARY);
+            actionsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            actionsHeader.setText(R.string.section_actions);
+            LinearLayout.LayoutParams actHeaderLayout = new LinearLayout.LayoutParams(MATCH, WRAP);
+            actHeaderLayout.bottomMargin = dp(this, 6);
+            panel.addView(actionsHeader, actHeaderLayout);
+
+            boolean anyAudible = panes.stream().anyMatch(VideoPane::isAudible);
+            Button muteToggle = button(this, anyAudible ? R.string.mute_all : R.string.unmute_all, false);
+            muteToggle.setOnClickListener(view -> {
+                boolean muteAll = panes.stream().anyMatch(VideoPane::isAudible);
+                for (VideoPane pane : panes) {
+                    pane.setMutedByGlobal(muteAll);
+                }
+                if (displayMenu != null) {
+                    displayMenu.dismiss();
+                }
+            });
+            LinearLayout.LayoutParams muteLayout = new LinearLayout.LayoutParams(MATCH, dp(this, 36));
+            muteLayout.bottomMargin = dp(this, 6);
+            panel.addView(muteToggle, muteLayout);
+
             Button reset = button(this, R.string.reset_layout, false);
             reset.setOnClickListener(view -> {
                 if (displayMenu != null) {
@@ -296,63 +520,70 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
                 }
                 arrangeAllInSlots();
             });
-            LinearLayout.LayoutParams resetLayout = new LinearLayout.LayoutParams(MATCH, dp(this, 38));
-            resetLayout.topMargin = dp(this, 6);
-            panel.addView(reset, resetLayout);
+            panel.addView(reset, new LinearLayout.LayoutParams(MATCH, dp(this, 36)));
         }
 
-        displayMenu = panelPopup(panel, 224);
+        displayMenu = panelPopup(panel, 236);
         displayMenu.setOnDismissListener(() -> displayMenu = null);
-        displayMenu.showAsDropDown(anchor, 0, dp(this, 6), Gravity.END);
+        displayMenu.showAsDropDown(anchor, 0, dp(this, 8), Gravity.END);
     }
 
-    private void applyDisplaySettings(boolean controls, boolean titles, boolean snap) {
-        boolean overlayChanged = showControls != controls || showTitles != titles;
+    private void applyDisplaySettings(boolean controls, boolean titles, boolean snap, boolean alwaysResize) {
+        boolean paneChanged = showControls != controls || showTitles != titles || alwaysShowResize != alwaysResize;
         showControls = controls;
         showTitles = titles;
         snapToEdges = snap;
+        alwaysShowResize = alwaysResize;
         displayPreferences.edit()
                 .putBoolean(SHOW_CONTROLS, controls)
                 .putBoolean(SHOW_TITLES, titles)
                 .putBoolean(SNAP_TO_EDGES, snap)
+                .putBoolean(ALWAYS_SHOW_RESIZE, alwaysResize)
                 .apply();
-        if (overlayChanged) {
+        if (paneChanged) {
             for (VideoPane pane : panes) {
-                pane.setDisplaySettings(controls, titles);
+                pane.setDisplaySettings(controls, titles, alwaysResize);
             }
         }
     }
 
     private LinearLayout createEmptyState(int actionHeight, int gap) {
-        LinearLayout state = column(this);
-        state.setGravity(Gravity.CENTER);
-        state.setPadding(dp(this, 18), 0, dp(this, 18), 0);
-        state.setBackground(shape(this, PANEL, 20, BORDER));
-        int iconSize = dp(this, compact ? 48 : 80);
-        state.addView(logo(), new LinearLayout.LayoutParams(iconSize, iconSize));
+        LinearLayout outer = column(this);
+        outer.setGravity(Gravity.CENTER);
 
-        TextView heading = text(this, compact ? 20 : 24, FOREGROUND);
+        LinearLayout card = column(this);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(dp(this, 24), dp(this, 28), dp(this, 24), dp(this, 28));
+        card.setBackground(shape(this, PANEL, 22, BORDER));
+        int iconSize = dp(this, compact ? 52 : 76);
+        card.addView(logo(), new LinearLayout.LayoutParams(iconSize, iconSize));
+
+        TextView heading = text(this, compact ? 20 : 22, FOREGROUND);
         heading.setText(R.string.empty_title);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         heading.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams headingLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
         headingLayout.topMargin = gap;
-        state.addView(heading, headingLayout);
+        card.addView(heading, headingLayout);
 
         TextView detail = text(this, 14, SECONDARY);
         detail.setText(getString(R.string.empty_description, CAPACITY));
         detail.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams detailLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
-        detailLayout.topMargin = dp(this, 4);
-        state.addView(detail, detailLayout);
+        detailLayout.topMargin = dp(this, 6);
+        card.addView(detail, detailLayout);
 
         Button choose = button(this, R.string.choose_videos, true);
         choose.setOnClickListener(view -> openVideoPicker());
-        choose.setMinimumWidth(dp(this, 128));
+        choose.setMinimumWidth(dp(this, 144));
         LinearLayout.LayoutParams chooseLayout = new LinearLayout.LayoutParams(WRAP, actionHeight);
-        chooseLayout.topMargin = gap;
-        state.addView(choose, chooseLayout);
-        return state;
+        chooseLayout.topMargin = dp(this, 18);
+        card.addView(choose, chooseLayout);
+
+        LinearLayout.LayoutParams cardLayout = new LinearLayout.LayoutParams(
+                compact ? WRAP : MATCH, WRAP);
+        outer.addView(card, cardLayout);
+        return outer;
     }
 
     private ImageView logo() {
@@ -365,10 +596,11 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     private void updateStageChrome() {
         boolean hasVideos = !panes.isEmpty();
         empty.setVisibility(hasVideos ? View.GONE : View.VISIBLE);
-        add.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
-        footer.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
         stage.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
-        count.setText(getString(R.string.pane_count, panes.size(), CAPACITY));
+        floatingToolbar.setVisibility(hasVideos && showToolbar ? View.VISIBLE : View.GONE);
+        revealPill.setVisibility(hasVideos && !showToolbar ? View.VISIBLE : View.GONE);
+        add.setText(getString(R.string.add_count, panes.size(), CAPACITY));
+        applyImmersiveSystemBars();
     }
 
     private boolean hasUnplacedPanes() {
@@ -436,16 +668,24 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
     private void fitPaneIntoSlot(VideoPane pane, int slotIndex, int slotTotal) {
         int columns = slotTotal >= 3 || (landscape && slotTotal == 2) ? 2 : 1;
         int rows = (slotTotal + columns - 1) / columns;
-        float gap = dp(this, 6);
-        float cellW = Math.max(1f, (stageWidth - gap * (columns - 1)) / columns);
-        float cellH = Math.max(1f, (stageHeight - gap * (rows - 1)) / rows);
+        float gap = dp(this, 4);
+
+        float areaLeft = showToolbar ? safeLeft : 0f;
+        float areaRight = showToolbar ? Math.max(areaLeft + 1f, stageWidth - safeRight) : stageWidth;
+        float areaTop = showToolbar ? safeTop + toolbarHeight + dp(this, 14) : 0f;
+        float areaBottom = showToolbar ? Math.max(areaTop + 1f, stageHeight - safeBottom - dp(this, 4)) : stageHeight;
+        float areaW = Math.max(1f, areaRight - areaLeft);
+        float areaH = Math.max(1f, areaBottom - areaTop);
+
+        float cellW = Math.max(1f, (areaW - gap * (columns - 1)) / columns);
+        float cellH = Math.max(1f, (areaH - gap * (rows - 1)) / rows);
 
         int row = slotIndex / columns;
         int col = slotIndex % columns;
         int itemsInRow = (row == rows - 1) ? (slotTotal - row * columns) : columns;
-        float rowCellW = itemsInRow == 1 ? stageWidth : cellW;
-        float cellX = itemsInRow == 1 ? 0f : col * (cellW + gap);
-        float cellY = row * (cellH + gap);
+        float rowCellW = itemsInRow == 1 ? areaW : cellW;
+        float cellX = areaLeft + (itemsInRow == 1 ? 0f : col * (cellW + gap));
+        float cellY = areaTop + row * (cellH + gap);
 
         float fitW = Math.min(rowCellW, cellH * pane.aspectRatio);
         fitW = clampWidth(pane.aspectRatio, fitW);
@@ -507,7 +747,6 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
             fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
             return;
         }
-        // Keep the center steady while adapting to the true aspect ratio.
         float oldHeight = pane.view.getHeight() > 0 ? pane.view.getHeight() : pane.height();
         float centerX = pane.x + pane.width / 2f;
         float centerY = pane.y + oldHeight / 2f;
@@ -540,16 +779,24 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
 
         float finalX = dragRawX;
         float finalY = dragRawY;
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
         if (snapToEdges) {
             float snapPx = dp(this, 10);
-            finalX = snapPositionX(pane, dragRawX, w, snapPx);
-            finalY = snapPositionY(pane, dragRawY, h, snapPx);
+            SnapResult sx = snapPositionX(pane, dragRawX, w, snapPx);
+            SnapResult sy = snapPositionY(pane, dragRawY, h, snapPx);
+            finalX = sx.value;
+            finalY = sy.value;
+            guideX = sx.guide;
+            guideY = sy.guide;
         }
+        snapGuide.setGuides(guideX, guideY);
         pane.applyBounds(clamp(finalX, 0f, maxX), clamp(finalY, 0f, maxY), w);
     }
 
     @Override
     public void onDragEnd(VideoPane pane) {
+        snapGuide.clear();
         pane.captureRatios(stageWidth, stageHeight);
     }
 
@@ -588,15 +835,22 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         float finalW = pinchRawW;
         float finalX = pinchRawX;
         float finalY = pinchRawY;
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
         if (snapToEdges) {
             float snapPx = dp(this, 10);
             if (Math.abs(finalW - maxW) <= snapPx) {
                 finalW = maxW;
             }
             float finalH = finalW / ar;
-            finalX = snapPositionX(pane, clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)), finalW, snapPx);
-            finalY = snapPositionY(pane, clamp(finalY, 0f, Math.max(0f, stageHeight - finalH)), finalH, snapPx);
+            SnapResult sx = snapPositionX(pane, clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)), finalW, snapPx);
+            SnapResult sy = snapPositionY(pane, clamp(finalY, 0f, Math.max(0f, stageHeight - finalH)), finalH, snapPx);
+            finalX = sx.value;
+            finalY = sy.value;
+            guideX = sx.guide;
+            guideY = sy.guide;
         }
+        snapGuide.setGuides(guideX, guideY);
         float finalH = finalW / ar;
         pane.applyBounds(
                 clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)),
@@ -606,6 +860,7 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
 
     @Override
     public void onPinchEnd(VideoPane pane) {
+        snapGuide.clear();
         pane.captureRatios(stageWidth, stageHeight);
     }
 
@@ -626,10 +881,16 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         float effectiveMax = Math.max(minW, Math.min(maxPaneWidth(ar), maxWAtAnchor));
         float width = clamp(targetWidth, minW, effectiveMax);
 
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
         if (snapToEdges) {
             float snapPx = dp(this, 10);
-            width = snapCornerResizeWidth(pane, width, minW, effectiveMax, snapPx);
+            CornerSnapResult sr = snapCornerResizeWidth(pane, width, minW, effectiveMax, snapPx);
+            width = sr.width;
+            guideX = sr.guideX;
+            guideY = sr.guideY;
         }
+        snapGuide.setGuides(guideX, guideY);
         float height = width / ar;
         float clampedX = clamp(pane.x, 0f, Math.max(0f, stageWidth - width));
         float clampedY = clamp(pane.y, 0f, Math.max(0f, stageHeight - height));
@@ -638,6 +899,7 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
 
     @Override
     public void onCornerResizeEnd(VideoPane pane) {
+        snapGuide.clear();
         pane.captureRatios(stageWidth, stageHeight);
     }
 
@@ -667,8 +929,9 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
         pane.captureRatios(stageWidth, stageHeight);
     }
 
-    private float snapPositionX(VideoPane active, float candidateX, float width, float threshold) {
+    private SnapResult snapPositionX(VideoPane active, float candidateX, float width, float threshold) {
         float bestX = candidateX;
+        float bestGuide = Float.NaN;
         float bestDist = threshold + 1f;
 
         float[] targets = new float[2 + panes.size() * 2];
@@ -689,23 +952,27 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
             if (distLeft < bestDist) {
                 bestDist = distLeft;
                 bestX = target;
+                bestGuide = target;
             }
             float distRight = Math.abs((candidateX + width) - target);
             if (distRight < bestDist) {
                 bestDist = distRight;
                 bestX = target - width;
+                bestGuide = target;
             }
         }
         float centerX = (stageWidth - width) / 2f;
         float distCenter = Math.abs(candidateX - centerX);
         if (distCenter < bestDist) {
             bestX = centerX;
+            bestGuide = stageWidth / 2f;
         }
-        return bestX;
+        return new SnapResult(bestX, bestGuide);
     }
 
-    private float snapPositionY(VideoPane active, float candidateY, float height, float threshold) {
+    private SnapResult snapPositionY(VideoPane active, float candidateY, float height, float threshold) {
         float bestY = candidateY;
+        float bestGuide = Float.NaN;
         float bestDist = threshold + 1f;
 
         float[] targets = new float[2 + panes.size() * 2];
@@ -726,28 +993,32 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
             if (distTop < bestDist) {
                 bestDist = distTop;
                 bestY = target;
+                bestGuide = target;
             }
             float distBottom = Math.abs((candidateY + height) - target);
             if (distBottom < bestDist) {
                 bestDist = distBottom;
                 bestY = target - height;
+                bestGuide = target;
             }
         }
         float centerY = (stageHeight - height) / 2f;
         float distCenter = Math.abs(candidateY - centerY);
         if (distCenter < bestDist) {
             bestY = centerY;
+            bestGuide = stageHeight / 2f;
         }
-        return bestY;
+        return new SnapResult(bestY, bestGuide);
     }
 
-    private float snapCornerResizeWidth(VideoPane active, float candidateW,
-                                        float minW, float maxW, float threshold) {
+    private CornerSnapResult snapCornerResizeWidth(VideoPane active, float candidateW,
+                                                   float minW, float maxW, float threshold) {
         float ar = active.aspectRatio;
         float bestW = candidateW;
+        float bestGuideX = Float.NaN;
+        float bestGuideY = Float.NaN;
         float bestDist = threshold + 1f;
 
-        // Check right-edge snap targets.
         float[] xTargets = new float[1 + panes.size() * 2];
         int xCount = 0;
         xTargets[xCount++] = stageWidth;
@@ -765,10 +1036,11 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
             if (dist < bestDist && snappedW >= minW && snappedW <= maxW) {
                 bestDist = dist;
                 bestW = snappedW;
+                bestGuideX = xTargets[i];
+                bestGuideY = Float.NaN;
             }
         }
 
-        // Check bottom-edge snap targets.
         float[] yTargets = new float[1 + panes.size() * 2];
         int yCount = 0;
         yTargets[yCount++] = stageHeight;
@@ -786,10 +1058,73 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
             if (dist < bestDist && snappedW >= minW && snappedW <= maxW) {
                 bestDist = dist;
                 bestW = snappedW;
+                bestGuideX = Float.NaN;
+                bestGuideY = yTargets[i];
             }
         }
 
-        return bestW;
+        return new CornerSnapResult(bestW, bestGuideX, bestGuideY);
+    }
+
+    private static final class SnapResult {
+        final float value;
+        final float guide;
+
+        SnapResult(float value, float guide) {
+            this.value = value;
+            this.guide = guide;
+        }
+    }
+
+    private static final class CornerSnapResult {
+        final float width;
+        final float guideX;
+        final float guideY;
+
+        CornerSnapResult(float width, float guideX, float guideY) {
+            this.width = width;
+            this.guideX = guideX;
+            this.guideY = guideY;
+        }
+    }
+
+    private static final class SnapGuideView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float guideX = Float.NaN;
+        private float guideY = Float.NaN;
+
+        SnapGuideView(Context context) {
+            super(context);
+            setClickable(false);
+            setFocusable(false);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            paint.setColor(0xd8bef486);
+            paint.setStrokeWidth(Math.max(1f, dp(context, 1)));
+        }
+
+        void setGuides(float x, float y) {
+            if (Float.compare(guideX, x) != 0 || Float.compare(guideY, y) != 0) {
+                guideX = x;
+                guideY = y;
+                invalidate();
+            }
+        }
+
+        void clear() {
+            setGuides(Float.NaN, Float.NaN);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (!Float.isNaN(guideX)) {
+                float drawX = clamp(guideX, paint.getStrokeWidth() / 2f, getWidth() - paint.getStrokeWidth() / 2f);
+                canvas.drawLine(drawX, 0f, drawX, getHeight(), paint);
+            }
+            if (!Float.isNaN(guideY)) {
+                float drawY = clamp(guideY, paint.getStrokeWidth() / 2f, getHeight() - paint.getStrokeWidth() / 2f);
+                canvas.drawLine(0f, drawY, getWidth(), drawY, paint);
+            }
+        }
     }
 
     // ---- Video picker & playback management ----
@@ -874,7 +1209,7 @@ public final class MainActivity extends Activity implements VideoPane.StageCallb
 
     private VideoPane createPane(Uri uri, String name) {
         VideoPane pane = new VideoPane(this, uri, name, compact,
-                showControls, showTitles,
+                showControls, showTitles, alwaysShowResize,
                 this::onPlaybackChanged, this::remove, this);
         pane.setAudioFocus(focusVolume, focusSuspended);
         return pane;

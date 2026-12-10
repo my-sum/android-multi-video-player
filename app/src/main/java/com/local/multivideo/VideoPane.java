@@ -4,7 +4,6 @@ import static com.local.multivideo.PlayerTheme.*;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.content.res.ColorStateList;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -62,7 +61,7 @@ final class VideoPane {
     private static final float DEFAULT_ASPECT_RATIO = 16f / 9f;
     private static final float MIN_ASPECT_RATIO = 0.2f;
     private static final float MAX_ASPECT_RATIO = 5f;
-    private static final int CORNER_RADIUS_DP = 10;
+    private static final int CORNER_RADIUS_DP = 6;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     static final AudioAttributes MEDIA_AUDIO = new AudioAttributes.Builder()
@@ -98,6 +97,7 @@ final class VideoPane {
     private final int titleHeight;
     private final int controlHeight;
     private final int resizeHandleSize;
+    private final int timeLabelMinWidthPx;
     private final int touchSlop;
     private final Drawable idleBorder;
     private final Drawable activeBorder;
@@ -108,6 +108,7 @@ final class VideoPane {
     private final ImageView resizeHandle;
     private final PlayerView surface;
     private final SeekBar progress;
+    private final TextView timeLabel;
     private final ImageButton playButton;
     private final ImageButton audioButton;
     private final ImageButton closeButton;
@@ -127,12 +128,14 @@ final class VideoPane {
     private boolean interacting;
     private boolean showControls;
     private boolean showTitle;
+    private boolean alwaysShowResize;
     private boolean overlayVisible;
+    private boolean wideEnoughForTime;
     private PopupWindow volumePopup;
 
     @SuppressLint("ClickableViewAccessibility")
     VideoPane(Context context, Uri uri, String name, boolean compact,
-              boolean showControls, boolean showTitle,
+              boolean showControls, boolean showTitle, boolean alwaysShowResize,
               Runnable playbackChanged, Consumer<VideoPane> remove,
               StageCallbacks stageCallbacks) {
         this.context = context;
@@ -142,8 +145,9 @@ final class VideoPane {
         this.stageCallbacks = stageCallbacks;
 
         titleHeight = dp(context, compact ? 30 : 34);
-        controlHeight = dp(context, compact ? 34 : 40);
-        resizeHandleSize = dp(context, compact ? 30 : 34);
+        controlHeight = dp(context, compact ? 34 : 38);
+        resizeHandleSize = dp(context, compact ? 28 : 32);
+        timeLabelMinWidthPx = dp(context, 250);
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         idleBorder = borderStroke(context, CORNER_RADIUS_DP, BORDER, 1);
         activeBorder = borderStroke(context, CORNER_RADIUS_DP, ACCENT, 2);
@@ -163,30 +167,31 @@ final class VideoPane {
 
         message = text(context, 12, FOREGROUND);
         message.setGravity(Gravity.CENTER);
-        message.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 4));
-        message.setBackground(shape(context, 0xe6222c2e, 8, 0));
+        message.setPadding(dp(context, 10), dp(context, 5), dp(context, 10), dp(context, 5));
+        message.setBackground(shape(context, 0xd8161f22, 10, BORDER));
         message.setVisibility(View.GONE);
         FrameLayout.LayoutParams messageLayout = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER);
         messageLayout.setMargins(dp(context, 6), 0, dp(context, 6), 0);
         view.addView(message, messageLayout);
 
         header = row(context);
-        header.setBackgroundColor(0xb8111719);
-        header.setPadding(dp(context, 10), 0, 0, 0);
+        header.setBackground(gradientScrim(true));
+        header.setPadding(dp(context, 10), 0, dp(context, 2), dp(context, 2));
         TextView title = text(context, 12, FOREGROUND);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        title.setShadowLayer(3f, 0f, 1f, 0xbb000000);
         title.setText(name);
+        title.setGravity(Gravity.CENTER_VERTICAL);
         attachHeaderDrag(title);
         header.addView(title, new LinearLayout.LayoutParams(0, MATCH, 1));
-        title.setGravity(Gravity.CENTER_VERTICAL);
         closeButton = iconButton(context, Symbol.CLOSE, FOREGROUND);
         closeButton.setContentDescription(context.getString(R.string.remove_video, name));
         closeButton.setOnClickListener(clicked -> remove.accept(this));
         view.addView(header, new FrameLayout.LayoutParams(MATCH, titleHeight, Gravity.TOP));
 
         floatingClose = new FrameLayout(context);
-        floatingClose.setBackground(shape(context, 0xd8111719, 8, 0));
+        floatingClose.setBackground(shape(context, 0xb8111719, 16, 0));
         FrameLayout.LayoutParams closeLayout = new FrameLayout.LayoutParams(
                 titleHeight, titleHeight, Gravity.TOP | Gravity.END);
         closeLayout.topMargin = dp(context, 4);
@@ -194,8 +199,8 @@ final class VideoPane {
         view.addView(floatingClose, closeLayout);
 
         controls = row(context);
-        controls.setBackgroundColor(0xc8111719);
-        controls.setPadding(0, 0, resizeHandleSize, 0);
+        controls.setBackground(gradientScrim(false));
+        controls.setPadding(dp(context, 2), dp(context, 2), resizeHandleSize, 0);
         playButton = iconButton(context, Symbol.PLAY, ACCENT);
         playButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
@@ -236,6 +241,14 @@ final class VideoPane {
         });
         controls.addView(progress, new LinearLayout.LayoutParams(0, MATCH, 1));
 
+        timeLabel = text(context, 11, FOREGROUND);
+        timeLabel.setSingleLine();
+        timeLabel.setGravity(Gravity.CENTER_VERTICAL);
+        timeLabel.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        timeLabel.setPadding(dp(context, 4), 0, dp(context, 2), 0);
+        timeLabel.setVisibility(View.GONE);
+        controls.addView(timeLabel, new LinearLayout.LayoutParams(WRAP, MATCH));
+
         audioButton = iconButton(context, Symbol.SOUND, ACCENT);
         audioButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
@@ -246,15 +259,14 @@ final class VideoPane {
 
         resizeHandle = new ImageView(context);
         resizeHandle.setScaleType(ImageView.ScaleType.CENTER);
-        resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, FOREGROUND));
-        resizeHandle.setBackgroundColor(0x66111719);
-        resizeHandle.setAlpha(0.75f);
+        resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, FOREGROUND, 16));
+        resizeHandle.setAlpha(0.85f);
         resizeHandle.setContentDescription(context.getString(R.string.resize_video, name));
         attachCornerResize(resizeHandle);
         view.addView(resizeHandle, new FrameLayout.LayoutParams(
                 resizeHandleSize, resizeHandleSize, Gravity.BOTTOM | Gravity.END));
 
-        setDisplaySettings(showControls, showTitle);
+        setDisplaySettings(showControls, showTitle, alwaysShowResize);
         updateControls();
         updateAudioButton();
     }
@@ -269,6 +281,14 @@ final class VideoPane {
 
     float bottom() {
         return y + height();
+    }
+
+    boolean isAudible() {
+        return audible;
+    }
+
+    void setMutedByGlobal(boolean muted) {
+        setAudible(!muted);
     }
 
     void applyBounds(float newX, float newY, float newWidth) {
@@ -288,6 +308,11 @@ final class VideoPane {
         }
         view.setTranslationX(newX);
         view.setTranslationY(newY);
+        boolean shouldShowTime = pixelW >= timeLabelMinWidthPx;
+        if (wideEnoughForTime != shouldShowTime) {
+            wideEnoughForTime = shouldShowTime;
+            updateProgress();
+        }
     }
 
     void captureRatios(int stageWidth, int stageHeight) {
@@ -511,7 +536,7 @@ final class VideoPane {
                 }
                 case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     stageCallbacks.onCornerResizeEnd(this);
-                    handle.setAlpha(0.75f);
+                    handle.setAlpha(0.85f);
                     setInteracting(false);
                     return true;
                 }
@@ -526,6 +551,7 @@ final class VideoPane {
         }
         interacting = active;
         view.setForeground(active ? activeBorder : idleBorder);
+        updateResizeHandleVisibility();
         if (active) {
             view.removeCallbacks(hideOverlay);
         } else {
@@ -533,12 +559,13 @@ final class VideoPane {
         }
     }
 
-    void setDisplaySettings(boolean showControls, boolean showTitle) {
+    void setDisplaySettings(boolean showControls, boolean showTitle, boolean alwaysShowResize) {
         if (volumePopup != null) {
             volumePopup.dismiss();
         }
         this.showControls = showControls;
         this.showTitle = showTitle;
+        this.alwaysShowResize = alwaysShowResize;
 
         detach(closeButton);
         header.setVisibility(showTitle ? View.VISIBLE : View.GONE);
@@ -548,6 +575,11 @@ final class VideoPane {
             floatingClose.addView(closeButton, new FrameLayout.LayoutParams(MATCH, MATCH));
         }
         setOverlayVisible(false);
+    }
+
+    private void updateResizeHandleVisibility() {
+        boolean visible = alwaysShowResize || showControls || overlayVisible || interacting;
+        resizeHandle.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
     private static void detach(View child) {
@@ -560,6 +592,7 @@ final class VideoPane {
         overlayVisible = visible;
         controls.setVisibility(showControls || visible ? View.VISIBLE : View.GONE);
         floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
+        updateResizeHandleVisibility();
         gestureLayer.setContentDescription(context.getString(
                 visible ? R.string.dismiss_controls : R.string.reveal_controls, name));
         updateProgress();
@@ -579,16 +612,14 @@ final class VideoPane {
     private SeekBar slider(int max, int description) {
         SeekBar slider = new SeekBar(context);
         slider.setMax(max);
-        slider.setPadding(dp(context, 4), 0, dp(context, 4), 0);
-        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
-        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        styleSeekBar(context, slider);
         slider.setContentDescription(context.getString(description, name));
         return slider;
     }
 
     private void showVolumePopup() {
         LinearLayout panel = column(context);
-        panel.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 4));
+        panel.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 6));
 
         LinearLayout heading = row(context);
         TextView label = text(context, 14, FOREGROUND);
@@ -603,7 +634,7 @@ final class VideoPane {
         adjustment.addView(mute, new LinearLayout.LayoutParams(dp(context, 42), MATCH));
         SeekBar volume = slider(MAX_VOLUME, R.string.volume_video);
         adjustment.addView(volume, new LinearLayout.LayoutParams(0, MATCH, 1));
-        panel.addView(adjustment, new LinearLayout.LayoutParams(MATCH, dp(context, 48)));
+        panel.addView(adjustment, new LinearLayout.LayoutParams(MATCH, dp(context, 46)));
 
         Runnable refreshMute = () -> {
             updateAudioIcon(mute);
@@ -836,6 +867,7 @@ final class VideoPane {
         if (!canSeek) {
             progress.setProgress(0);
             progress.setStateDescription(null);
+            timeLabel.setVisibility(View.GONE);
             return;
         }
         long shownPosition = scrubbing ? progressPosition(duration) : player.getCurrentPosition();
@@ -845,6 +877,14 @@ final class VideoPane {
         String time = context.getString(R.string.time_progress, formatTime(shownPosition), formatTime(duration));
         if (!TextUtils.equals(progress.getStateDescription(), time)) {
             progress.setStateDescription(time);
+        }
+        if (wideEnoughForTime) {
+            if (!TextUtils.equals(timeLabel.getText(), time)) {
+                timeLabel.setText(time);
+            }
+            timeLabel.setVisibility(View.VISIBLE);
+        } else {
+            timeLabel.setVisibility(View.GONE);
         }
         if (scrubbing) {
             setMessage(time);

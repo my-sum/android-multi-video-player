@@ -8,8 +8,10 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.View;
@@ -18,17 +20,21 @@ import android.widget.Button;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
+import android.widget.SeekBar;
+import android.widget.Switch;
 import android.widget.TextView;
 
 final class PlayerTheme {
-    static final int BACKGROUND = 0xff111719;
-    static final int PANEL = 0xff1c2527;
+    static final int BACKGROUND = 0xff0d1214;
+    static final int PANEL = 0xff1a2326;
+    static final int PANEL_TRANSLUCENT = 0xdc161f22;
     static final int VIDEO = 0xff080b0c;
-    static final int BORDER = 0xff334144;
+    static final int BORDER = 0xff314044;
+    static final int DIVIDER = 0x553d4f54;
     static final int FOREGROUND = 0xfff0f5ef;
-    static final int SECONDARY = 0xffb7c5be;
+    static final int SECONDARY = 0xffa7b8b0;
     static final int ACCENT = 0xffbef486;
-    static final int ON_ACCENT = 0xff172310;
+    static final int ON_ACCENT = 0xff16220f;
 
     private PlayerTheme() {}
 
@@ -73,10 +79,17 @@ final class PlayerTheme {
         return drawable;
     }
 
+    static GradientDrawable gradientScrim(boolean topDown) {
+        GradientDrawable.Orientation orientation = topDown
+                ? GradientDrawable.Orientation.TOP_BOTTOM
+                : GradientDrawable.Orientation.BOTTOM_TOP;
+        return new GradientDrawable(orientation, new int[]{0xd60b1012, 0x6e0b1012, 0x000b1012});
+    }
+
     static Button button(Context context, int label, boolean primary) {
         Button button = new Button(context);
         button.setText(label);
-        button.setTextSize(14);
+        button.setTextSize(13);
         button.setTextColor(primary ? ON_ACCENT : FOREGROUND);
         button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         button.setAllCaps(false);
@@ -89,7 +102,7 @@ final class PlayerTheme {
         button.setStateListAnimator(null);
         int fill = primary ? ACCENT : PANEL;
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44000000),
-                shape(context, fill, 12, primary ? 0 : BORDER), null));
+                shape(context, fill, 18, primary ? 0 : BORDER), null));
         return button;
     }
 
@@ -98,36 +111,102 @@ final class PlayerTheme {
         button.setPadding(0, 0, 0, 0);
         button.setScaleType(ImageButton.ScaleType.CENTER);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null,
-                shape(context, 0xffffffff, 10, 0)));
+                shape(context, 0xffffffff, 18, 0)));
         button.setImageDrawable(new ControlIcon(context, symbol, color));
         return button;
+    }
+
+    static Switch styledSwitch(Context context, int labelRes, boolean checked) {
+        Switch sw = new Switch(context);
+        sw.setText(labelRes);
+        sw.setTextColor(FOREGROUND);
+        sw.setTextSize(14);
+        sw.setChecked(checked);
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{}
+        };
+        sw.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, SECONDARY}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0x77bef486, 0x993a4a4e}));
+        return sw;
+    }
+
+    static View divider(Context context) {
+        View line = new View(context);
+        line.setBackgroundColor(DIVIDER);
+        return line;
+    }
+
+    static void styleSeekBar(Context context, SeekBar bar) {
+        int trackHeight = dp(context, 3);
+        int thumbSize = dp(context, 12);
+
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(0x55d8e4df);
+        trackBg.setCornerRadius(trackHeight);
+        trackBg.setSize(-1, trackHeight);
+
+        GradientDrawable trackFill = new GradientDrawable();
+        trackFill.setColor(ACCENT);
+        trackFill.setCornerRadius(trackHeight);
+        trackFill.setSize(-1, trackHeight);
+
+        ClipDrawable progressClip = new ClipDrawable(trackFill, Gravity.START, ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(new Drawable[]{trackBg, progressClip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        layers.setLayerGravity(0, Gravity.CENTER_VERTICAL);
+        layers.setLayerGravity(1, Gravity.CENTER_VERTICAL);
+        layers.setLayerHeight(0, trackHeight);
+        layers.setLayerHeight(1, trackHeight);
+
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setColor(ACCENT);
+        thumb.setSize(thumbSize, thumbSize);
+
+        bar.setProgressDrawable(layers);
+        bar.setThumb(thumb);
+        bar.setSplitTrack(false);
+        bar.setPadding(dp(context, 6), 0, dp(context, 6), 0);
     }
 
     static PopupWindow panelPopup(View content, int widthDp) {
         Context context = content.getContext();
         PopupWindow popup = new PopupWindow(content, dp(context, widthDp),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        popup.setBackgroundDrawable(shape(context, PANEL, 12, BORDER));
-        popup.setElevation(dp(context, 8));
+        popup.setBackgroundDrawable(shape(context, PANEL, 14, BORDER));
+        popup.setElevation(dp(context, 10));
         popup.setOutsideTouchable(true);
         return popup;
     }
 
-    enum Symbol { PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE }
+    enum Symbol { PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR }
 
     static final class ControlIcon extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final int size;
         private final Symbol symbol;
 
         ControlIcon(Context context, Symbol symbol, int color) {
+            this(context, symbol, color, 18);
+        }
+
+        ControlIcon(Context context, Symbol symbol, int color, int sizeDp) {
             this.symbol = symbol;
-            size = dp(context, 20);
+            size = dp(context, sizeDp);
             paint.setColor(color);
-            paint.setStrokeWidth(1.8f);
+            paint.setStrokeWidth(1.9f);
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
+
+            shadowPaint.setColor(0x99000000);
+            shadowPaint.setStyle(Paint.Style.STROKE);
+            shadowPaint.setStrokeWidth(3.4f);
+            shadowPaint.setStrokeCap(Paint.Cap.ROUND);
+            shadowPaint.setStrokeJoin(Paint.Join.ROUND);
         }
 
         @Override
@@ -139,15 +218,15 @@ final class PlayerTheme {
             path.reset();
             switch (symbol) {
                 case PLAY -> {
-                    path.moveTo(7, 4);
-                    path.lineTo(20, 12);
-                    path.lineTo(7, 20);
+                    path.moveTo(7, 4.5f);
+                    path.lineTo(19.5f, 12);
+                    path.lineTo(7, 19.5f);
                     path.close();
                     canvas.drawPath(path, paint);
                 }
                 case PAUSE -> {
-                    canvas.drawRoundRect(6, 4, 10, 20, 1, 1, paint);
-                    canvas.drawRoundRect(14, 4, 18, 20, 1, 1, paint);
+                    canvas.drawRoundRect(6, 4.5f, 10, 19.5f, 1.2f, 1.2f, paint);
+                    canvas.drawRoundRect(14, 4.5f, 18, 19.5f, 1.2f, 1.2f, paint);
                 }
                 case SOUND, MUTE -> {
                     path.moveTo(3, 9);
@@ -181,9 +260,40 @@ final class PlayerTheme {
                     canvas.drawPath(path, paint);
                 }
                 case RESIZE -> {
+                    canvas.drawLine(19, 8.5f, 8.5f, 19, shadowPaint);
+                    canvas.drawLine(19, 14.5f, 14.5f, 19, shadowPaint);
                     paint.setStyle(Paint.Style.STROKE);
-                    canvas.drawLine(19, 9, 9, 19, paint);
-                    canvas.drawLine(19, 15, 15, 19, paint);
+                    canvas.drawLine(19, 8.5f, 8.5f, 19, paint);
+                    canvas.drawLine(19, 14.5f, 14.5f, 19, paint);
+                }
+                case SETTINGS -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(4, 7, 20, 7, paint);
+                    canvas.drawLine(4, 12, 20, 12, paint);
+                    canvas.drawLine(4, 17, 20, 17, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(9, 7, 2.2f, paint);
+                    canvas.drawCircle(15, 12, 2.2f, paint);
+                    canvas.drawCircle(10, 17, 2.2f, paint);
+                }
+                case HIDE_BAR -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    // Four corner brackets pointing outward (enter fullscreen/immersive)
+                    canvas.drawLine(4, 9, 4, 4, paint);
+                    canvas.drawLine(4, 4, 9, 4, paint);
+                    canvas.drawLine(15, 4, 20, 4, paint);
+                    canvas.drawLine(20, 4, 20, 9, paint);
+                    canvas.drawLine(4, 15, 4, 20, paint);
+                    canvas.drawLine(4, 20, 9, 20, paint);
+                    canvas.drawLine(15, 20, 20, 20, paint);
+                    canvas.drawLine(20, 20, 20, 15, paint);
+                }
+                case SHOW_BAR -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    // Three clean horizontal menu lines / exit immersive trigger
+                    canvas.drawLine(5, 8, 19, 8, paint);
+                    canvas.drawLine(5, 12, 19, 12, paint);
+                    canvas.drawLine(5, 16, 19, 16, paint);
                 }
             }
             canvas.restore();

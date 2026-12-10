@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">多视频播放器</string>
     <string name="add_videos">添加视频</string>
+    <string name="add_count">添加 %1$d/%2$d</string>
     <string name="choose_videos">选择视频</string>
     <string name="empty_title">选择本地视频</string>
     <string name="empty_description">可一次多选，最多 %1$d 路同屏播放。</string>
@@ -14,9 +15,17 @@
     <string name="play_all">全部播放</string>
     <string name="pause_all">全部暂停</string>
     <string name="display_settings">显示</string>
+    <string name="section_display">界面显示</string>
+    <string name="section_actions">快捷操作</string>
+    <string name="show_toolbar">顶部工具栏</string>
+    <string name="hide_toolbar">隐藏工具栏</string>
+    <string name="reveal_toolbar">显示工具栏</string>
     <string name="show_controls">播放控件</string>
     <string name="show_titles">视频名称</string>
     <string name="snap_to_edges">边缘吸附</string>
+    <string name="always_show_resize">常显缩放角标</string>
+    <string name="mute_all">全部静音</string>
+    <string name="unmute_all">恢复声音</string>
     <string name="reset_layout">重新排列</string>
     <string name="resize_video">调整 %1$s 的大小</string>
     <string name="reveal_controls">显示 %1$s 的控件</string>
