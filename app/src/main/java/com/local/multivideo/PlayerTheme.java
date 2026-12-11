@@ -25,16 +25,19 @@ import android.widget.Switch;
 import android.widget.TextView;
 
 final class PlayerTheme {
-    static final int BACKGROUND = 0xff0d1214;
-    static final int PANEL = 0xff1a2326;
-    static final int PANEL_TRANSLUCENT = 0xdc161f22;
-    static final int VIDEO = 0xff080b0c;
-    static final int BORDER = 0xff314044;
-    static final int DIVIDER = 0x553d4f54;
-    static final int FOREGROUND = 0xfff0f5ef;
-    static final int SECONDARY = 0xffa7b8b0;
-    static final int ACCENT = 0xffbef486;
-    static final int ON_ACCENT = 0xff16220f;
+    static final int BACKGROUND = 0xffffffff;
+    static final int SURFACE_SUBTLE = 0xfff4f5f7;
+    static final int PANEL = 0xffffffff;
+    static final int PANEL_TRANSLUCENT = 0xf2ffffff;
+    static final int VIDEO = 0xff0d1016;
+    static final int ON_VIDEO = 0xfff5f7fa;
+    static final int BORDER = 0xffe6e9ef;
+    static final int DIVIDER = 0xffeceef2;
+    static final int FOREGROUND = 0xff1a1d24;
+    static final int SECONDARY = 0xff7b8290;
+    static final int ACCENT = 0xff2f6bff;
+    static final int ACCENT_SOFT = 0xffeaf1ff;
+    static final int ON_ACCENT = 0xffffffff;
 
     private PlayerTheme() {}
 
@@ -100,9 +103,9 @@ final class PlayerTheme {
         button.setMinimumWidth(0);
         button.setPadding(dp(context, 12), 0, dp(context, 12), 0);
         button.setStateListAnimator(null);
-        int fill = primary ? ACCENT : PANEL;
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44000000),
-                shape(context, fill, 18, primary ? 0 : BORDER), null));
+        int fill = primary ? ACCENT : SURFACE_SUBTLE;
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(primary ? 0x26000000 : 0x16000000),
+                shape(context, fill, 20, 0), null));
         return button;
     }
 
@@ -110,7 +113,7 @@ final class PlayerTheme {
         ImageButton button = new ImageButton(context);
         button.setPadding(0, 0, 0, 0);
         button.setScaleType(ImageButton.ScaleType.CENTER);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), null,
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18000000), null,
                 shape(context, 0xffffffff, 18, 0)));
         button.setImageDrawable(new ControlIcon(context, symbol, color));
         return button;
@@ -126,8 +129,8 @@ final class PlayerTheme {
                 new int[]{android.R.attr.state_checked},
                 new int[]{}
         };
-        sw.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, SECONDARY}));
-        sw.setTrackTintList(new ColorStateList(states, new int[]{0x77bef486, 0x993a4a4e}));
+        sw.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xffffffff}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0x552f6bff, 0xffd5dae3}));
         return sw;
     }
 
@@ -175,15 +178,15 @@ final class PlayerTheme {
         Context context = content.getContext();
         PopupWindow popup = new PopupWindow(content, dp(context, widthDp),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        popup.setBackgroundDrawable(shape(context, PANEL, 14, BORDER));
-        popup.setElevation(dp(context, 10));
+        popup.setBackgroundDrawable(shape(context, PANEL, 16, BORDER));
+        popup.setElevation(dp(context, 12));
         popup.setOutsideTouchable(true);
         return popup;
     }
 
     enum Symbol {
         PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR,
-        PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER
+        PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER, HOME, MORE, STAR, GRID
     }
 
     static final class ControlIcon extends Drawable {
@@ -350,6 +353,47 @@ final class PlayerTheme {
                     path.lineTo(3.5f, 18.5f);
                     path.close();
                     canvas.drawPath(path, paint);
+                }
+                case HOME -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(4, 11.5f);
+                    path.lineTo(12, 4.5f);
+                    path.lineTo(20, 11.5f);
+                    canvas.drawPath(path, paint);
+                    path.reset();
+                    path.moveTo(6.5f, 10.5f);
+                    path.lineTo(6.5f, 19.5f);
+                    path.lineTo(17.5f, 19.5f);
+                    path.lineTo(17.5f, 10.5f);
+                    canvas.drawPath(path, paint);
+                }
+                case MORE -> {
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(12, 6, 1.8f, paint);
+                    canvas.drawCircle(12, 12, 1.8f, paint);
+                    canvas.drawCircle(12, 18, 1.8f, paint);
+                }
+                case STAR -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(12, 3.8f);
+                    path.lineTo(14.5f, 9.0f);
+                    path.lineTo(20.2f, 9.8f);
+                    path.lineTo(16.0f, 13.8f);
+                    path.lineTo(17.0f, 19.5f);
+                    path.lineTo(12, 16.8f);
+                    path.lineTo(7.0f, 19.5f);
+                    path.lineTo(8.0f, 13.8f);
+                    path.lineTo(3.8f, 9.8f);
+                    path.lineTo(9.5f, 9.0f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                }
+                case GRID -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(4.2f, 4.2f, 10.6f, 10.6f, 1.6f, 1.6f, paint);
+                    canvas.drawRoundRect(13.4f, 4.2f, 19.8f, 10.6f, 1.6f, 1.6f, paint);
+                    canvas.drawRoundRect(4.2f, 13.4f, 10.6f, 19.8f, 1.6f, 1.6f, paint);
+                    canvas.drawRoundRect(13.4f, 13.4f, 19.8f, 19.8f, 1.6f, 1.6f, paint);
                 }
             }
             canvas.restore();

@@ -173,10 +173,10 @@ final class VideoPane {
         attachCanvasGestures(gestureLayer);
         view.addView(gestureLayer, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        message = text(context, 12, FOREGROUND);
+        message = text(context, 12, ON_VIDEO);
         message.setGravity(Gravity.CENTER);
         message.setPadding(dp(context, 10), dp(context, 5), dp(context, 10), dp(context, 5));
-        message.setBackground(shape(context, 0xd8161f22, 10, BORDER));
+        message.setBackground(shape(context, 0xd812161d, 10, 0x44ffffff));
         message.setVisibility(View.GONE);
         FrameLayout.LayoutParams messageLayout = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER);
         messageLayout.setMargins(dp(context, 6), 0, dp(context, 6), 0);
@@ -185,7 +185,7 @@ final class VideoPane {
         header = row(context);
         header.setBackground(gradientScrim(true));
         header.setPadding(dp(context, 10), 0, dp(context, 2), dp(context, 2));
-        titleView = text(context, 12, FOREGROUND);
+        titleView = text(context, 12, ON_VIDEO);
         titleView.setSingleLine();
         titleView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         titleView.setShadowLayer(3f, 0f, 1f, 0xbb000000);
@@ -193,7 +193,7 @@ final class VideoPane {
         titleView.setGravity(Gravity.CENTER_VERTICAL);
         attachHeaderDrag(titleView);
         header.addView(titleView, new LinearLayout.LayoutParams(0, MATCH, 1));
-        closeButton = iconButton(context, Symbol.CLOSE, FOREGROUND);
+        closeButton = iconButton(context, Symbol.CLOSE, ON_VIDEO);
         closeButton.setContentDescription(context.getString(R.string.remove_video, source.title));
         closeButton.setOnClickListener(clicked -> remove.accept(this));
         view.addView(header, new FrameLayout.LayoutParams(MATCH, titleHeight, Gravity.TOP));
@@ -249,7 +249,7 @@ final class VideoPane {
         });
         controls.addView(progress, new LinearLayout.LayoutParams(0, MATCH, 1));
 
-        timeLabel = text(context, 11, FOREGROUND);
+        timeLabel = text(context, 11, ON_VIDEO);
         timeLabel.setSingleLine();
         timeLabel.setGravity(Gravity.CENTER_VERTICAL);
         timeLabel.setShadowLayer(3f, 0f, 1f, 0xbb000000);
@@ -257,7 +257,7 @@ final class VideoPane {
         timeLabel.setVisibility(View.GONE);
         controls.addView(timeLabel, new LinearLayout.LayoutParams(WRAP, MATCH));
 
-        swapButton = iconButton(context, Symbol.PLAYLIST, FOREGROUND);
+        swapButton = iconButton(context, Symbol.PLAYLIST, ON_VIDEO);
         swapButton.setContentDescription(context.getString(R.string.swap_video, source.title));
         swapButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
@@ -276,7 +276,7 @@ final class VideoPane {
 
         resizeHandle = new ImageView(context);
         resizeHandle.setScaleType(ImageView.ScaleType.CENTER);
-        resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, FOREGROUND, 16));
+        resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, ON_VIDEO, 16));
         resizeHandle.setAlpha(0.85f);
         resizeHandle.setContentDescription(context.getString(R.string.resize_video, source.title));
         attachCornerResize(resizeHandle);

@@ -65,14 +65,14 @@ final class PlaylistSidebarView extends LinearLayout {
         super(context);
         this.callbacks = callbacks;
         setOrientation(VERTICAL);
-        setBackgroundColor(0xf2161f22);
+        setBackgroundColor(0xfaffffff);
         setElevation(dp(context, 14));
         setClickable(true);
         setFocusable(true);
         setVisibility(GONE);
 
-        rowNormalBg = shape(context, BACKGROUND, 10, BORDER);
-        rowDraggingBg = shape(context, 0xff1e2d22, 10, ACCENT);
+        rowNormalBg = shape(context, SURFACE_SUBTLE, 12, 0);
+        rowDraggingBg = shape(context, ACCENT_SOFT, 12, ACCENT);
         rowMarginBottomPx = dp(context, 6);
 
         LinearLayout header = row(context);
@@ -174,13 +174,13 @@ final class PlaylistSidebarView extends LinearLayout {
         headerTitle.setText(ctx.getString(R.string.playlist_title, items.size()));
 
         if (targetPaneIndex >= 0) {
-            targetBanner.setBackground(shape(ctx, 0xff1e2d22, 10, ACCENT));
+            targetBanner.setBackground(shape(ctx, ACCENT_SOFT, 12, ACCENT));
             targetHeading.setTextColor(ACCENT);
             targetHeading.setText(ctx.getString(R.string.playlist_replace_target, targetPaneIndex + 1));
             targetSubtitle.setText(targetPaneTitle == null ? "" : targetPaneTitle);
             targetSubtitle.setVisibility(VISIBLE);
         } else {
-            targetBanner.setBackground(shape(ctx, BACKGROUND, 10, BORDER));
+            targetBanner.setBackground(shape(ctx, SURFACE_SUBTLE, 12, 0));
             targetHeading.setTextColor(SECONDARY);
             targetHeading.setText(R.string.playlist_browse_hint);
             targetSubtitle.setVisibility(GONE);

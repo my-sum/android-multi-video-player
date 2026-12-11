@@ -23,6 +23,7 @@ final class PlaylistStore {
 
     private static final String PREFS_NAME = "playlist_store";
     private static final String KEY_ITEMS = "items_v1";
+    private static final String KEY_PENDING_STAGE = "pending_stage_v1";
 
     private static volatile PlaylistStore instance;
 
@@ -220,25 +221,38 @@ final class PlaylistStore {
             }
         }
         pendingStageIds.clear();
+        persistPending();
         return result;
     }
 
     private void load() {
         String raw = prefs.getString(KEY_ITEMS, null);
-        if (raw == null || raw.isBlank()) {
-            return;
-        }
-        try {
-            JSONArray array = new JSONArray(raw);
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject obj = array.optJSONObject(i);
-                VideoSource source = VideoSource.fromJson(obj);
-                if (source != null && !containsUri(source.uri)) {
-                    items.add(source);
+        if (raw != null && !raw.isBlank()) {
+            try {
+                JSONArray array = new JSONArray(raw);
+                for (int i = 0; i < array.length(); i++) {
+                    JSONObject obj = array.optJSONObject(i);
+                    VideoSource source = VideoSource.fromJson(obj);
+                    if (source != null && !containsUri(source.uri)) {
+                        items.add(source);
+                    }
                 }
+            } catch (JSONException ignored) {
+                // Ignore corrupted saved playlist and start clean.
             }
-        } catch (JSONException ignored) {
-            // Ignore corrupted saved playlist and start clean.
+        }
+        String rawPending = prefs.getString(KEY_PENDING_STAGE, null);
+        if (rawPending != null && !rawPending.isBlank()) {
+            try {
+                JSONArray array = new JSONArray(rawPending);
+                for (int i = 0; i < array.length(); i++) {
+                    String id = array.optString(i, "");
+                    if (!id.isBlank() && findById(id) != null) {
+                        pendingStageIds.add(id);
+                    }
+                }
+            } catch (JSONException ignored) {
+            }
         }
     }
 
@@ -250,7 +264,22 @@ final class PlaylistStore {
             } catch (JSONException ignored) {
             }
         }
-        prefs.edit().putString(KEY_ITEMS, array.toString()).apply();
+        JSONArray pendingArray = new JSONArray();
+        for (String id : pendingStageIds) {
+            pendingArray.put(id);
+        }
+        prefs.edit()
+                .putString(KEY_ITEMS, array.toString())
+                .putString(KEY_PENDING_STAGE, pendingArray.toString())
+                .apply();
+    }
+
+    private void persistPending() {
+        JSONArray pendingArray = new JSONArray();
+        for (String id : pendingStageIds) {
+            pendingArray.put(id);
+        }
+        prefs.edit().putString(KEY_PENDING_STAGE, pendingArray.toString()).apply();
     }
 
     private void notifyListeners() {
