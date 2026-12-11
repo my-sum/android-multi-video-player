@@ -181,7 +181,10 @@ final class PlayerTheme {
         return popup;
     }
 
-    enum Symbol { PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR }
+    enum Symbol {
+        PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR,
+        PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER
+    }
 
     static final class ControlIcon extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -294,6 +297,59 @@ final class PlayerTheme {
                     canvas.drawLine(5, 8, 19, 8, paint);
                     canvas.drawLine(5, 12, 19, 12, paint);
                     canvas.drawLine(5, 16, 19, 16, paint);
+                }
+                case PLAYLIST -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(4, 7, 15, 7, paint);
+                    canvas.drawLine(4, 12, 13, 12, paint);
+                    canvas.drawLine(4, 17, 11, 17, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    path.moveTo(15, 11.5f);
+                    path.lineTo(20.5f, 15f);
+                    path.lineTo(15, 18.5f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                }
+                case GLOBE -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawCircle(12, 12, 8.5f, paint);
+                    canvas.drawLine(3.8f, 12, 20.2f, 12, paint);
+                    canvas.drawOval(8.2f, 3.5f, 15.8f, 20.5f, paint);
+                }
+                case DRAG_HANDLE -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(6, 9, 18, 9, paint);
+                    canvas.drawLine(6, 15, 18, 15, paint);
+                }
+                case PLUS -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(12, 5.5f, 12, 18.5f, paint);
+                    canvas.drawLine(5.5f, 12, 18.5f, 12, paint);
+                }
+                case BACK -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(15, 5.5f);
+                    path.lineTo(8.5f, 12);
+                    path.lineTo(15, 18.5f);
+                    canvas.drawPath(path, paint);
+                }
+                case FORWARD -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(9, 5.5f);
+                    path.lineTo(15.5f, 12);
+                    path.lineTo(9, 18.5f);
+                    canvas.drawPath(path, paint);
+                }
+                case FOLDER -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(3.5f, 7.5f);
+                    path.lineTo(9.5f, 7.5f);
+                    path.lineTo(11.5f, 9.5f);
+                    path.lineTo(20.5f, 9.5f);
+                    path.lineTo(20.5f, 18.5f);
+                    path.lineTo(3.5f, 18.5f);
+                    path.close();
+                    canvas.drawPath(path, paint);
                 }
             }
             canvas.restore();

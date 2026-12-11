@@ -27,15 +27,19 @@ import android.widget.TextView;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
-import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.Consumer;
 
 @UnstableApi
@@ -53,6 +57,8 @@ final class VideoPane {
         void onCornerResizeTo(VideoPane pane, float targetWidth);
         void onCornerResizeEnd(VideoPane pane);
         void onToggleMaximize(VideoPane pane);
+        void onPaneSelected(VideoPane pane);
+        boolean isSidebarOpen();
     }
 
     private static final int SEEK_STEPS = 1000;
@@ -69,8 +75,9 @@ final class VideoPane {
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build();
 
-    final Uri uri;
     final FrameLayout view;
+
+    private VideoSource source;
 
     float aspectRatio = DEFAULT_ASPECT_RATIO;
     boolean aspectResolved;
@@ -91,7 +98,6 @@ final class VideoPane {
     float savedWidthRatio;
 
     private final Context context;
-    private final String name;
     private final Runnable playbackChanged;
     private final StageCallbacks stageCallbacks;
     private final int titleHeight;
@@ -102,6 +108,7 @@ final class VideoPane {
     private final Drawable idleBorder;
     private final Drawable activeBorder;
     private final LinearLayout header;
+    private final TextView titleView;
     private final LinearLayout controls;
     private final FrameLayout floatingClose;
     private final View gestureLayer;
@@ -110,6 +117,7 @@ final class VideoPane {
     private final SeekBar progress;
     private final TextView timeLabel;
     private final ImageButton playButton;
+    private final ImageButton swapButton;
     private final ImageButton audioButton;
     private final ImageButton closeButton;
     private final TextView message;
@@ -118,7 +126,7 @@ final class VideoPane {
     private ExoPlayer player;
     private Symbol playbackIcon;
     private long position;
-    private boolean playWhenStarted = true;
+    private boolean playWhenStarted = false;
     private boolean audible = true;
     private int volumePercent = MAX_VOLUME;
     private float focusVolume;
@@ -126,6 +134,7 @@ final class VideoPane {
     private boolean pausedForFocus;
     private boolean scrubbing;
     private boolean interacting;
+    private boolean selected;
     private boolean showControls;
     private boolean showTitle;
     private boolean alwaysShowResize;
@@ -134,13 +143,12 @@ final class VideoPane {
     private PopupWindow volumePopup;
 
     @SuppressLint("ClickableViewAccessibility")
-    VideoPane(Context context, Uri uri, String name, boolean compact,
+    VideoPane(Context context, VideoSource source, boolean compact,
               boolean showControls, boolean showTitle, boolean alwaysShowResize,
               Runnable playbackChanged, Consumer<VideoPane> remove,
               StageCallbacks stageCallbacks) {
         this.context = context;
-        this.uri = uri;
-        this.name = name;
+        this.source = source;
         this.playbackChanged = playbackChanged;
         this.stageCallbacks = stageCallbacks;
 
@@ -177,16 +185,16 @@ final class VideoPane {
         header = row(context);
         header.setBackground(gradientScrim(true));
         header.setPadding(dp(context, 10), 0, dp(context, 2), dp(context, 2));
-        TextView title = text(context, 12, FOREGROUND);
-        title.setSingleLine();
-        title.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        title.setShadowLayer(3f, 0f, 1f, 0xbb000000);
-        title.setText(name);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        attachHeaderDrag(title);
-        header.addView(title, new LinearLayout.LayoutParams(0, MATCH, 1));
+        titleView = text(context, 12, FOREGROUND);
+        titleView.setSingleLine();
+        titleView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        titleView.setShadowLayer(3f, 0f, 1f, 0xbb000000);
+        titleView.setText(source.title);
+        titleView.setGravity(Gravity.CENTER_VERTICAL);
+        attachHeaderDrag(titleView);
+        header.addView(titleView, new LinearLayout.LayoutParams(0, MATCH, 1));
         closeButton = iconButton(context, Symbol.CLOSE, FOREGROUND);
-        closeButton.setContentDescription(context.getString(R.string.remove_video, name));
+        closeButton.setContentDescription(context.getString(R.string.remove_video, source.title));
         closeButton.setOnClickListener(clicked -> remove.accept(this));
         view.addView(header, new FrameLayout.LayoutParams(MATCH, titleHeight, Gravity.TOP));
 
@@ -249,6 +257,15 @@ final class VideoPane {
         timeLabel.setVisibility(View.GONE);
         controls.addView(timeLabel, new LinearLayout.LayoutParams(WRAP, MATCH));
 
+        swapButton = iconButton(context, Symbol.PLAYLIST, FOREGROUND);
+        swapButton.setContentDescription(context.getString(R.string.swap_video, source.title));
+        swapButton.setOnClickListener(clicked -> {
+            stageCallbacks.onBringToFront(this);
+            stageCallbacks.onPaneSelected(this);
+            scheduleOverlayHide();
+        });
+        controls.addView(swapButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
+
         audioButton = iconButton(context, Symbol.SOUND, ACCENT);
         audioButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
@@ -261,7 +278,7 @@ final class VideoPane {
         resizeHandle.setScaleType(ImageView.ScaleType.CENTER);
         resizeHandle.setImageDrawable(new ControlIcon(context, Symbol.RESIZE, FOREGROUND, 16));
         resizeHandle.setAlpha(0.85f);
-        resizeHandle.setContentDescription(context.getString(R.string.resize_video, name));
+        resizeHandle.setContentDescription(context.getString(R.string.resize_video, source.title));
         attachCornerResize(resizeHandle);
         view.addView(resizeHandle, new FrameLayout.LayoutParams(
                 resizeHandleSize, resizeHandleSize, Gravity.BOTTOM | Gravity.END));
@@ -269,6 +286,58 @@ final class VideoPane {
         setDisplaySettings(showControls, showTitle, alwaysShowResize);
         updateControls();
         updateAudioButton();
+    }
+
+    VideoSource getSource() {
+        return source;
+    }
+
+    Uri getUri() {
+        return source.uri;
+    }
+
+    String getTitle() {
+        return source.title;
+    }
+
+    void setSelected(boolean selected) {
+        if (this.selected != selected) {
+            this.selected = selected;
+            updateBorder();
+        }
+    }
+
+    void replaceSource(VideoSource newSource) {
+        if (newSource == null) {
+            return;
+        }
+        if (volumePopup != null) {
+            volumePopup.dismiss();
+        }
+        this.source = newSource;
+        this.position = 0;
+        this.playWhenStarted = false;
+        this.aspectResolved = false;
+
+        titleView.setText(newSource.title);
+        closeButton.setContentDescription(context.getString(R.string.remove_video, newSource.title));
+        swapButton.setContentDescription(context.getString(R.string.swap_video, newSource.title));
+        resizeHandle.setContentDescription(context.getString(R.string.resize_video, newSource.title));
+        progress.setContentDescription(context.getString(R.string.seek_video, newSource.title));
+        updateAudioButton();
+        gestureLayer.setContentDescription(context.getString(
+                overlayVisible ? R.string.dismiss_controls : R.string.reveal_controls, newSource.title));
+
+        if (player != null) {
+            surface.setPlayer(null);
+            ExoPlayer previous = player;
+            player = null;
+            previous.release();
+            start();
+        } else {
+            updateControls();
+        }
+        playbackChanged.run();
     }
 
     float height() {
@@ -376,8 +445,12 @@ final class VideoPane {
 
                     @Override
                     public boolean onSingleTapConfirmed(MotionEvent e) {
-                        if (!showControls || !showTitle) {
+                        if (stageCallbacks.isSidebarOpen()) {
+                            stageCallbacks.onPaneSelected(VideoPane.this);
+                        } else if (!showControls || !showTitle) {
                             setOverlayVisible(!overlayVisible);
+                        } else {
+                            stageCallbacks.onPaneSelected(VideoPane.this);
                         }
                         return true;
                     }
@@ -457,6 +530,12 @@ final class VideoPane {
                 new GestureDetector.SimpleOnGestureListener() {
                     @Override
                     public boolean onDown(MotionEvent e) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean onSingleTapConfirmed(MotionEvent e) {
+                        stageCallbacks.onPaneSelected(VideoPane.this);
                         return true;
                     }
 
@@ -550,13 +629,17 @@ final class VideoPane {
             return;
         }
         interacting = active;
-        view.setForeground(active ? activeBorder : idleBorder);
+        updateBorder();
         updateResizeHandleVisibility();
         if (active) {
             view.removeCallbacks(hideOverlay);
         } else {
             scheduleOverlayHide();
         }
+    }
+
+    private void updateBorder() {
+        view.setForeground(interacting || selected ? activeBorder : idleBorder);
     }
 
     void setDisplaySettings(boolean showControls, boolean showTitle, boolean alwaysShowResize) {
@@ -594,7 +677,7 @@ final class VideoPane {
         floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
         updateResizeHandleVisibility();
         gestureLayer.setContentDescription(context.getString(
-                visible ? R.string.dismiss_controls : R.string.reveal_controls, name));
+                visible ? R.string.dismiss_controls : R.string.reveal_controls, source.title));
         updateProgress();
         scheduleOverlayHide();
     }
@@ -613,7 +696,7 @@ final class VideoPane {
         SeekBar slider = new SeekBar(context);
         slider.setMax(max);
         styleSeekBar(context, slider);
-        slider.setContentDescription(context.getString(description, name));
+        slider.setContentDescription(context.getString(description, source.title));
         return slider;
     }
 
@@ -638,7 +721,7 @@ final class VideoPane {
 
         Runnable refreshMute = () -> {
             updateAudioIcon(mute);
-            mute.setContentDescription(context.getString(audible ? R.string.mute_video : R.string.unmute_video, name));
+            mute.setContentDescription(context.getString(audible ? R.string.mute_video : R.string.unmute_video, source.title));
         };
         refreshMute.run();
         volume.setProgress(audible ? volumePercent : 0);
@@ -682,13 +765,34 @@ final class VideoPane {
         }
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true);
+        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(20_000);
+        if (!source.headers.isEmpty()) {
+            Map<String, String> props = new LinkedHashMap<>();
+            for (Map.Entry<String, String> entry : source.headers.entrySet()) {
+                if ("User-Agent".equalsIgnoreCase(entry.getKey())) {
+                    httpFactory.setUserAgent(entry.getValue());
+                } else {
+                    props.put(entry.getKey(), entry.getValue());
+                }
+            }
+            if (!props.isEmpty()) {
+                httpFactory.setDefaultRequestProperties(props);
+            }
+        }
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
+        DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
+
         player = new ExoPlayer.Builder(context, renderers)
+                .setMediaSourceFactory(mediaSourceFactory)
                 .setAudioAttributes(MEDIA_AUDIO, false)
                 .build();
         applyAudio();
         player.addListener(new Player.Listener() {
             @Override
-            public void onEvents(Player source, Player.Events events) {
+            public void onEvents(Player sourcePlayer, Player.Events events) {
                 updateControls();
                 playbackChanged.run();
             }
@@ -699,7 +803,7 @@ final class VideoPane {
             }
         });
         surface.setPlayer(player);
-        player.setMediaItem(MediaItem.fromUri(uri), position);
+        player.setMediaItem(source.toMediaItem(), position);
         applyPlayRequest(playWhenStarted);
         player.prepare();
         updateControls();
@@ -817,9 +921,7 @@ final class VideoPane {
 
     Bundle save(int stageWidth, int stageHeight) {
         captureRatios(stageWidth, stageHeight);
-        Bundle state = new Bundle();
-        state.putParcelable("uri", uri);
-        state.putString("name", name);
+        Bundle state = source.toBundle();
         state.putLong("position", player == null ? position : player.getCurrentPosition());
         state.putBoolean("play", player == null ? playWhenStarted : isPlayRequested());
         state.putBoolean("audible", audible);
@@ -914,7 +1016,7 @@ final class VideoPane {
 
     private void updateAudioButton() {
         updateAudioIcon(audioButton);
-        audioButton.setContentDescription(context.getString(R.string.volume_video, name));
+        audioButton.setContentDescription(context.getString(R.string.volume_video, source.title));
         audioButton.setStateDescription(volumeText());
     }
 
@@ -940,7 +1042,7 @@ final class VideoPane {
         if (symbol != playbackIcon) {
             playbackIcon = symbol;
             playButton.setImageDrawable(new ControlIcon(context, symbol, ACCENT));
-            playButton.setContentDescription(context.getString(label, name));
+            playButton.setContentDescription(context.getString(label, source.title));
         }
         updateProgress();
         if (!scrubbing) {
@@ -957,6 +1059,10 @@ final class VideoPane {
                     case PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
                          PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
                          PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> R.string.cannot_read;
+                    case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.cannot_network;
+                    case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                         PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> R.string.cannot_http_denied;
                     case PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                          PlaybackException.ERROR_CODE_DECODING_FAILED,
                          PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,

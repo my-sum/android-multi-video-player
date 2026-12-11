@@ -1,0 +1,261 @@
+package com.local.multivideo;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.Uri;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+
+final class PlaylistStore {
+    interface Listener {
+        void onPlaylistChanged();
+    }
+
+    private static final String PREFS_NAME = "playlist_store";
+    private static final String KEY_ITEMS = "items_v1";
+
+    private static volatile PlaylistStore instance;
+
+    private final SharedPreferences prefs;
+    private final List<VideoSource> items = new ArrayList<>();
+    private final LinkedHashSet<String> pendingStageIds = new LinkedHashSet<>();
+    private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
+
+    private PlaylistStore(Context appContext) {
+        this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        load();
+    }
+
+    static PlaylistStore get(Context context) {
+        if (instance == null) {
+            synchronized (PlaylistStore.class) {
+                if (instance == null) {
+                    instance = new PlaylistStore(context.getApplicationContext());
+                }
+            }
+        }
+        return instance;
+    }
+
+    void addListener(Listener listener) {
+        if (listener != null) {
+            listeners.add(listener);
+        }
+    }
+
+    void removeListener(Listener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
+        }
+    }
+
+    synchronized List<VideoSource> getAll() {
+        return Collections.unmodifiableList(new ArrayList<>(items));
+    }
+
+    synchronized int size() {
+        return items.size();
+    }
+
+    synchronized boolean containsUri(Uri uri) {
+        return findByUri(uri) != null;
+    }
+
+    synchronized VideoSource findById(String id) {
+        if (id == null) {
+            return null;
+        }
+        for (VideoSource item : items) {
+            if (id.equals(item.id)) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    synchronized VideoSource findByUri(Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        for (VideoSource item : items) {
+            if (item.uri.equals(uri)) {
+                return item;
+            }
+        }
+        return null;
+    }
+
+    boolean add(VideoSource source, boolean markPendingForStage) {
+        boolean changed;
+        synchronized (this) {
+            if (source == null || containsUri(source.uri)) {
+                return false;
+            }
+            items.add(source);
+            if (markPendingForStage) {
+                pendingStageIds.add(source.id);
+            }
+            persist();
+            changed = true;
+        }
+        if (changed) {
+            notifyListeners();
+        }
+        return true;
+    }
+
+    List<VideoSource> addAll(Collection<VideoSource> sources, boolean markPendingForStage) {
+        List<VideoSource> added = new ArrayList<>();
+        synchronized (this) {
+            for (VideoSource source : sources) {
+                if (source == null || containsUri(source.uri)) {
+                    continue;
+                }
+                items.add(source);
+                added.add(source);
+                if (markPendingForStage) {
+                    pendingStageIds.add(source.id);
+                }
+            }
+            if (!added.isEmpty()) {
+                persist();
+            }
+        }
+        if (!added.isEmpty()) {
+            notifyListeners();
+        }
+        return added;
+    }
+
+    boolean removeById(String id) {
+        boolean removed = false;
+        synchronized (this) {
+            for (int i = 0; i < items.size(); i++) {
+                if (items.get(i).id.equals(id)) {
+                    items.remove(i);
+                    pendingStageIds.remove(id);
+                    persist();
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if (removed) {
+            notifyListeners();
+        }
+        return removed;
+    }
+
+    boolean removeByUri(Uri uri) {
+        boolean removed = false;
+        synchronized (this) {
+            for (int i = 0; i < items.size(); i++) {
+                VideoSource item = items.get(i);
+                if (item.uri.equals(uri)) {
+                    items.remove(i);
+                    pendingStageIds.remove(item.id);
+                    persist();
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if (removed) {
+            notifyListeners();
+        }
+        return removed;
+    }
+
+    boolean move(int fromIndex, int toIndex) {
+        boolean moved;
+        synchronized (this) {
+            if (fromIndex < 0 || fromIndex >= items.size()
+                    || toIndex < 0 || toIndex >= items.size()
+                    || fromIndex == toIndex) {
+                return false;
+            }
+            VideoSource item = items.remove(fromIndex);
+            items.add(toIndex, item);
+            persist();
+            moved = true;
+        }
+        if (moved) {
+            notifyListeners();
+        }
+        return true;
+    }
+
+    void clear() {
+        boolean hadItems;
+        synchronized (this) {
+            hadItems = !items.isEmpty();
+            items.clear();
+            pendingStageIds.clear();
+            persist();
+        }
+        if (hadItems) {
+            notifyListeners();
+        }
+    }
+
+    synchronized List<VideoSource> consumePendingForStage() {
+        if (pendingStageIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<VideoSource> result = new ArrayList<>();
+        for (String id : pendingStageIds) {
+            VideoSource source = findById(id);
+            if (source != null) {
+                result.add(source);
+            }
+        }
+        pendingStageIds.clear();
+        return result;
+    }
+
+    private void load() {
+        String raw = prefs.getString(KEY_ITEMS, null);
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject obj = array.optJSONObject(i);
+                VideoSource source = VideoSource.fromJson(obj);
+                if (source != null && !containsUri(source.uri)) {
+                    items.add(source);
+                }
+            }
+        } catch (JSONException ignored) {
+            // Ignore corrupted saved playlist and start clean.
+        }
+    }
+
+    private void persist() {
+        JSONArray array = new JSONArray();
+        for (VideoSource item : items) {
+            try {
+                array.put(item.toJson());
+            } catch (JSONException ignored) {
+            }
+        }
+        prefs.edit().putString(KEY_ITEMS, array.toString()).apply();
+    }
+
+    private void notifyListeners() {
+        for (Listener listener : listeners) {
+            listener.onPlaylistChanged();
+        }
+    }
+}
