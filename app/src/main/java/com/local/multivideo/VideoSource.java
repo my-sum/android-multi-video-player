@@ -3,8 +3,10 @@ package com.local.multivideo;
 import android.net.Uri;
 import android.os.Bundle;
 
+import androidx.annotation.OptIn;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.util.UnstableApi;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -72,6 +74,7 @@ final class VideoSource {
         return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
     }
 
+    @OptIn(markerClass = UnstableApi.class)
     String formatBadge() {
         if (sourceType == SourceType.LOCAL_FILE) {
             return "本地";

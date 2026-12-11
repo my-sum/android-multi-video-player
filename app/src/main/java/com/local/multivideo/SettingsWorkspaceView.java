@@ -1,0 +1,793 @@
+package com.local.multivideo;
+
+import static com.local.multivideo.PlayerTheme.*;
+
+import android.app.AlertDialog;
+import android.content.Context;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Full-screen Settings workspace accessible directly from the bottom bar.
+ * Hosts unlimited searchable browsing history, bookmark manager, browser preferences, and display settings.
+ */
+final class SettingsWorkspaceView extends FrameLayout {
+    interface Callbacks {
+        void onOpenUrlInBrowser(String url);
+        void onBrowserPrefsChanged(boolean reloadUa);
+        boolean isShowBottomBar();
+        boolean isShowControls();
+        boolean isShowTitles();
+        boolean isSnapToEdges();
+        boolean isAlwaysShowResize();
+        void onDisplaySettingChanged(boolean showBottomBar, boolean showControls,
+                                     boolean showTitles, boolean snapToEdges, boolean alwaysShowResize);
+    }
+
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final int TOP_BAR_BG = 0xffffffff;
+    private static final int OMNIBOX_BG = 0xfff3f5f8;
+    private static final int[] ICON_TINTS = {
+            0xffeaf1ff, 0xfffff2e8, 0xffeaf8f0, 0xfff3eeff
+    };
+    private static final int[] ICON_TEXT_COLORS = {
+            0xff2f6bff, 0xffe67322, 0xff1e9e5a, 0xff7c4dff
+    };
+
+    private static final int PAGE_MAIN = 0;
+    private static final int PAGE_HISTORY = 1;
+    private static final int PAGE_BOOKMARKS = 2;
+
+    private final Context context;
+    private final Callbacks callbacks;
+    private final BrowserPrefsStore prefs;
+
+    private int activePage = PAGE_MAIN;
+    private int safeLeft;
+    private int safeTop;
+    private int safeRight;
+
+    // Main settings page
+    private LinearLayout mainPage;
+    private LinearLayout mainHeader;
+    private TextView historyCountText;
+    private TextView bookmarksCountText;
+    private TextView engineValueText;
+    private Switch desktopUaSwitch;
+    private Switch adBlockSwitch;
+    private Switch bottomBarSwitch;
+    private Switch controlsSwitch;
+    private Switch titlesSwitch;
+    private Switch snapSwitch;
+    private Switch resizeSwitch;
+    private boolean bindingSwitches;
+
+    // Full-screen searchable History subpage
+    private LinearLayout historyPage;
+    private LinearLayout historyHeader;
+    private TextView historyHeaderTitle;
+    private Button historyClearBtn;
+    private LinearLayout historySearchBar;
+    private EditText historySearchInput;
+    private ImageButton historySearchClearBtn;
+    private TextView historyEmptyView;
+    private ListView historyListView;
+    private final List<BrowserPrefsStore.HistoryEntry> visibleHistory = new ArrayList<>();
+    private BaseAdapter historyAdapter;
+
+    // Full-screen Bookmarks subpage
+    private LinearLayout bookmarksPage;
+    private LinearLayout bookmarksHeader;
+    private TextView bookmarksHeaderTitle;
+    private LinearLayout bookmarksListContainer;
+
+    SettingsWorkspaceView(Context context, Callbacks callbacks) {
+        super(context);
+        this.context = context;
+        this.callbacks = callbacks;
+        this.prefs = new BrowserPrefsStore(context);
+        setBackgroundColor(BACKGROUND);
+
+        buildMainPage();
+        buildHistoryPage();
+        buildBookmarksPage();
+        showPage(PAGE_MAIN);
+    }
+
+    void updateSafeInsets(int left, int top, int right) {
+        safeLeft = left;
+        safeTop = top;
+        safeRight = right;
+        applyHeaderInsets(mainHeader);
+        applyHeaderInsets(historyHeader);
+        applyHeaderInsets(bookmarksHeader);
+    }
+
+    private void applyHeaderInsets(View header) {
+        if (header != null) {
+            header.setPadding(
+                    safeLeft + dp(context, 14),
+                    safeTop + dp(context, 10),
+                    safeRight + dp(context, 14),
+                    dp(context, 10));
+        }
+    }
+
+    void refresh() {
+        refreshMainSummary();
+        if (activePage == PAGE_HISTORY) {
+            refreshFilteredHistory();
+        } else if (activePage == PAGE_BOOKMARKS) {
+            refreshBookmarksPage();
+        }
+    }
+
+    void openHistorySubpage() {
+        showPage(PAGE_HISTORY);
+    }
+
+    boolean handleBackPressed() {
+        if (activePage != PAGE_MAIN) {
+            showPage(PAGE_MAIN);
+            return true;
+        }
+        return false;
+    }
+
+    private void showPage(int page) {
+        if (activePage == PAGE_HISTORY && page != PAGE_HISTORY && historySearchInput != null) {
+            hideKeyboard(historySearchInput);
+        }
+        activePage = page;
+        mainPage.setVisibility(page == PAGE_MAIN ? VISIBLE : GONE);
+        historyPage.setVisibility(page == PAGE_HISTORY ? VISIBLE : GONE);
+        bookmarksPage.setVisibility(page == PAGE_BOOKMARKS ? VISIBLE : GONE);
+        if (page == PAGE_MAIN) {
+            refreshMainSummary();
+        } else if (page == PAGE_HISTORY) {
+            if (historySearchInput != null) {
+                historySearchInput.setText("");
+            }
+            refreshFilteredHistory();
+        } else if (page == PAGE_BOOKMARKS) {
+            refreshBookmarksPage();
+        }
+    }
+
+    // ---- Main Settings Page ----
+
+    private void buildMainPage() {
+        mainPage = column(context);
+        mainPage.setBackgroundColor(BACKGROUND);
+
+        mainHeader = row(context);
+        mainHeader.setBackgroundColor(TOP_BAR_BG);
+        mainHeader.setElevation(dp(context, 1));
+        mainHeader.setGravity(Gravity.CENTER_VERTICAL);
+        applyHeaderInsets(mainHeader);
+
+        TextView title = text(context, 18, FOREGROUND);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setText(R.string.settings_title);
+        mainHeader.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        mainPage.addView(mainHeader, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        mainPage.addView(divider(context), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        ScrollView scroll = new ScrollView(context);
+        scroll.setFillViewport(true);
+        LinearLayout content = column(context);
+        content.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 28));
+
+        // Section 1: History & Bookmarks
+        content.addView(buildSectionLabel(R.string.settings_section_data), sectionLabelLp(false));
+        LinearLayout dataCard = buildCard();
+
+        historyCountText = text(context, 12, SECONDARY);
+        dataCard.addView(buildNavRow(context.getString(R.string.browser_history), historyCountText,
+                () -> showPage(PAGE_HISTORY)), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        bookmarksCountText = text(context, 12, SECONDARY);
+        dataCard.addView(buildNavRow(context.getString(R.string.settings_bookmarks), bookmarksCountText,
+                () -> showPage(PAGE_BOOKMARKS)), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        content.addView(dataCard, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Section 2: Browser settings
+        content.addView(buildSectionLabel(R.string.settings_section_browser), sectionLabelLp(true));
+        LinearLayout browserCard = buildCard();
+
+        engineValueText = text(context, 12, ACCENT);
+        engineValueText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        browserCard.addView(buildNavRow("默认搜索引擎", engineValueText, () -> {
+            int next = (prefs.getSearchEngine() + 1) % 3;
+            prefs.setSearchEngine(next);
+            refreshMainSummary();
+            Toast.makeText(context,
+                    context.getString(R.string.browser_engine_switched, prefs.getSearchEngineName()),
+                    Toast.LENGTH_SHORT).show();
+        }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        browserCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        desktopUaSwitch = styledSwitch(context, R.string.browser_desktop_ua, prefs.isDesktopUa());
+        desktopUaSwitch.setPadding(dp(context, 14), 0, dp(context, 12), 0);
+        desktopUaSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (bindingSwitches) {
+                return;
+            }
+            prefs.setDesktopUa(checked);
+            callbacks.onBrowserPrefsChanged(true);
+        });
+        browserCard.addView(desktopUaSwitch, new LinearLayout.LayoutParams(MATCH, dp(context, 48)));
+
+        browserCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        adBlockSwitch = styledSwitch(context, R.string.browser_ad_block, prefs.isAdBlockEnabled());
+        adBlockSwitch.setPadding(dp(context, 14), 0, dp(context, 12), 0);
+        adBlockSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (bindingSwitches) {
+                return;
+            }
+            prefs.setAdBlockEnabled(checked);
+            callbacks.onBrowserPrefsChanged(false);
+        });
+        browserCard.addView(adBlockSwitch, new LinearLayout.LayoutParams(MATCH, dp(context, 48)));
+
+        content.addView(browserCard, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Section 3: Player & display settings
+        content.addView(buildSectionLabel(R.string.settings_section_player), sectionLabelLp(true));
+        LinearLayout playerCard = buildCard();
+
+        bottomBarSwitch = addDisplaySwitch(playerCard, R.string.show_bottom_bar, false);
+        controlsSwitch = addDisplaySwitch(playerCard, R.string.show_controls, true);
+        titlesSwitch = addDisplaySwitch(playerCard, R.string.show_titles, true);
+        snapSwitch = addDisplaySwitch(playerCard, R.string.snap_to_edges, true);
+        resizeSwitch = addDisplaySwitch(playerCard, R.string.always_show_resize, true);
+
+        content.addView(playerCard, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Footer brand card
+        LinearLayout brandCard = row(context);
+        brandCard.setGravity(Gravity.CENTER_VERTICAL);
+        brandCard.setBackground(shape(context, PANEL, 16, BORDER));
+        brandCard.setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12));
+
+        ImageView logo = new ImageView(context);
+        logo.setImageResource(R.drawable.ic_duoniao_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40));
+        logoLp.setMarginEnd(dp(context, 12));
+        brandCard.addView(logo, logoLp);
+
+        LinearLayout brandTextCol = column(context);
+        TextView appTitle = text(context, 15, FOREGROUND);
+        appTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        appTitle.setText(R.string.app_name);
+        brandTextCol.addView(appTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        TextView tagline = text(context, 11, SECONDARY);
+        tagline.setText(R.string.settings_about_tagline);
+        LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        tagLp.topMargin = dp(context, 2);
+        brandTextCol.addView(tagline, tagLp);
+
+        brandCard.addView(brandTextCol, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        brandLp.topMargin = dp(context, 20);
+        content.addView(brandCard, brandLp);
+
+        scroll.addView(content, new FrameLayout.LayoutParams(MATCH, WRAP));
+        mainPage.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        addView(mainPage, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    private Switch addDisplaySwitch(LinearLayout card, int labelRes, boolean addTopDivider) {
+        if (addTopDivider) {
+            card.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+        }
+        Switch sw = styledSwitch(context, labelRes, false);
+        sw.setPadding(dp(context, 14), 0, dp(context, 12), 0);
+        sw.setOnCheckedChangeListener((b, checked) -> {
+            if (bindingSwitches) {
+                return;
+            }
+            callbacks.onDisplaySettingChanged(
+                    bottomBarSwitch.isChecked(),
+                    controlsSwitch.isChecked(),
+                    titlesSwitch.isChecked(),
+                    snapSwitch.isChecked(),
+                    resizeSwitch.isChecked());
+        });
+        card.addView(sw, new LinearLayout.LayoutParams(MATCH, dp(context, 48)));
+        return sw;
+    }
+
+    private void refreshMainSummary() {
+        int historyCount = prefs.getHistoryCount();
+        historyCountText.setText(context.getString(R.string.settings_count_items, historyCount));
+
+        int bookmarkCount = prefs.getBookmarks().size();
+        bookmarksCountText.setText(context.getString(R.string.settings_count_bookmarks, bookmarkCount));
+
+        engineValueText.setText(prefs.getSearchEngineName());
+
+        bindingSwitches = true;
+        desktopUaSwitch.setChecked(prefs.isDesktopUa());
+        adBlockSwitch.setChecked(prefs.isAdBlockEnabled());
+        bottomBarSwitch.setChecked(callbacks.isShowBottomBar());
+        controlsSwitch.setChecked(callbacks.isShowControls());
+        titlesSwitch.setChecked(callbacks.isShowTitles());
+        snapSwitch.setChecked(callbacks.isSnapToEdges());
+        resizeSwitch.setChecked(callbacks.isAlwaysShowResize());
+        bindingSwitches = false;
+    }
+
+    // ---- Full-screen Searchable History Subpage ----
+
+    private void buildHistoryPage() {
+        historyPage = column(context);
+        historyPage.setBackgroundColor(BACKGROUND);
+
+        historyHeader = row(context);
+        historyHeader.setBackgroundColor(TOP_BAR_BG);
+        historyHeader.setElevation(dp(context, 1));
+        historyHeader.setGravity(Gravity.CENTER_VERTICAL);
+        applyHeaderInsets(historyHeader);
+
+        ImageButton backBtn = iconButton(context, Symbol.BACK, FOREGROUND);
+        backBtn.setOnClickListener(v -> showPage(PAGE_MAIN));
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
+        backLp.setMarginEnd(dp(context, 6));
+        historyHeader.addView(backBtn, backLp);
+
+        historyHeaderTitle = text(context, 16, FOREGROUND);
+        historyHeaderTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        historyHeader.addView(historyHeaderTitle, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        historyClearBtn = button(context, R.string.browser_history_clear, false);
+        historyClearBtn.setOnClickListener(v -> confirmClearHistory());
+        historyHeader.addView(historyClearBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 32)));
+
+        historyPage.addView(historyHeader, new LinearLayout.LayoutParams(MATCH, WRAP));
+        historyPage.addView(divider(context), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        // Search filter bar
+        LinearLayout searchWrap = column(context);
+        searchWrap.setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 8));
+
+        historySearchBar = row(context);
+        historySearchBar.setGravity(Gravity.CENTER_VERTICAL);
+        historySearchBar.setBackground(shape(context, TOP_BAR_BG, 16, BORDER));
+        historySearchBar.setPadding(dp(context, 14), 0, dp(context, 6), 0);
+
+        historySearchInput = new EditText(context);
+        historySearchInput.setHint(R.string.browser_history_search_hint);
+        historySearchInput.setHintTextColor(0xff9aa1ae);
+        historySearchInput.setTextColor(FOREGROUND);
+        historySearchInput.setTextSize(14);
+        historySearchInput.setSingleLine(true);
+        historySearchInput.setBackground(null);
+        historySearchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        historySearchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        historySearchInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                refreshFilteredHistory();
+            }
+        });
+        historySearchBar.addView(historySearchInput, new LinearLayout.LayoutParams(0, dp(context, 42), 1f));
+
+        historySearchClearBtn = iconButton(context, Symbol.CLOSE, SECONDARY);
+        historySearchClearBtn.setVisibility(GONE);
+        historySearchClearBtn.setOnClickListener(v -> historySearchInput.setText(""));
+        historySearchBar.addView(historySearchClearBtn, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 30)));
+
+        searchWrap.addView(historySearchBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+        historyPage.addView(searchWrap, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Body host: empty state or virtualized ListView
+        FrameLayout bodyHost = new FrameLayout(context);
+
+        historyEmptyView = text(context, 13, SECONDARY);
+        historyEmptyView.setGravity(Gravity.CENTER);
+        historyEmptyView.setPadding(dp(context, 24), dp(context, 48), dp(context, 24), dp(context, 24));
+        bodyHost.addView(historyEmptyView, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
+
+        historyListView = new ListView(context);
+        historyListView.setDivider(null);
+        historyListView.setDividerHeight(0);
+        historyListView.setClipToPadding(false);
+        historyListView.setPadding(dp(context, 14), dp(context, 2), dp(context, 14), dp(context, 20));
+        historyAdapter = new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return visibleHistory.size();
+            }
+
+            @Override
+            public BrowserPrefsStore.HistoryEntry getItem(int position) {
+                return visibleHistory.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                HistoryHolder holder;
+                if (convertView == null) {
+                    FrameLayout wrapper = new FrameLayout(context);
+                    wrapper.setPadding(0, dp(context, 4), 0, dp(context, 4));
+
+                    LinearLayout rowLayout = row(context);
+                    rowLayout.setGravity(Gravity.CENTER_VERTICAL);
+                    rowLayout.setBackground(shape(context, PANEL, 14, BORDER));
+                    rowLayout.setPadding(dp(context, 10), dp(context, 10), dp(context, 6), dp(context, 10));
+
+                    TextView badge = text(context, 13, ACCENT);
+                    badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                    badge.setGravity(Gravity.CENTER);
+                    LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
+                    badgeLp.setMarginEnd(dp(context, 10));
+                    rowLayout.addView(badge, badgeLp);
+
+                    LinearLayout info = column(context);
+                    TextView rowTitle = text(context, 13, FOREGROUND);
+                    rowTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                    rowTitle.setSingleLine();
+                    rowTitle.setEllipsize(TextUtils.TruncateAt.END);
+                    info.addView(rowTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                    TextView rowMeta = text(context, 11, SECONDARY);
+                    rowMeta.setSingleLine();
+                    rowMeta.setEllipsize(TextUtils.TruncateAt.END);
+                    LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                    metaLp.topMargin = dp(context, 2);
+                    info.addView(rowMeta, metaLp);
+
+                    rowLayout.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+                    ImageButton delBtn = iconButton(context, Symbol.CLOSE, SECONDARY);
+                    delBtn.setFocusable(false);
+                    delBtn.setFocusableInTouchMode(false);
+                    rowLayout.addView(delBtn, new LinearLayout.LayoutParams(dp(context, 32), dp(context, 32)));
+
+                    wrapper.addView(rowLayout, new FrameLayout.LayoutParams(MATCH, WRAP));
+                    holder = new HistoryHolder(rowLayout, badge, rowTitle, rowMeta, delBtn);
+                    wrapper.setTag(holder);
+                    convertView = wrapper;
+                } else {
+                    holder = (HistoryHolder) convertView.getTag();
+                }
+
+                BrowserPrefsStore.HistoryEntry entry = getItem(position);
+                int tintBg = ICON_TINTS[position % ICON_TINTS.length];
+                int tintFg = ICON_TEXT_COLORS[position % ICON_TEXT_COLORS.length];
+                String labelSrc = entry.title.isBlank() ? formatDisplayHost(entry.url) : entry.title;
+                String initial = labelSrc.isEmpty() ? "W" : labelSrc.substring(0, 1).toUpperCase(Locale.ROOT);
+
+                holder.badge.setText(initial);
+                holder.badge.setTextColor(tintFg);
+                holder.badge.setBackground(shape(context, tintBg, 10, 0));
+                holder.title.setText(labelSrc);
+                String timeStr = formatHistoryTime(entry.visitedAt);
+                String host = formatDisplayHost(entry.url);
+                holder.meta.setText(timeStr.isEmpty() ? host : host + " · " + timeStr);
+
+                holder.rowLayout.setOnClickListener(v -> {
+                    hideKeyboard(historySearchInput);
+                    callbacks.onOpenUrlInBrowser(entry.url);
+                });
+                holder.removeBtn.setOnClickListener(v -> {
+                    prefs.removeHistory(entry.url);
+                    refreshFilteredHistory();
+                    refreshMainSummary();
+                });
+                return convertView;
+            }
+        };
+        historyListView.setAdapter(historyAdapter);
+        bodyHost.addView(historyListView, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        historyPage.addView(bodyHost, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        addView(historyPage, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    private void refreshFilteredHistory() {
+        String query = historySearchInput != null ? historySearchInput.getText().toString().trim() : "";
+        historySearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
+        int totalCount = prefs.getHistoryCount();
+        List<BrowserPrefsStore.HistoryEntry> matched = prefs.searchHistory(query);
+
+        visibleHistory.clear();
+        visibleHistory.addAll(matched);
+        historyAdapter.notifyDataSetChanged();
+
+        historyHeaderTitle.setText(query.isEmpty()
+                ? context.getString(R.string.browser_history_count, totalCount)
+                : context.getString(R.string.browser_history) + " (" + matched.size() + "/" + totalCount + ")");
+        historyClearBtn.setVisibility(totalCount > 0 ? VISIBLE : GONE);
+        historySearchBar.setVisibility(totalCount > 0 ? VISIBLE : GONE);
+
+        if (matched.isEmpty()) {
+            historyListView.setVisibility(GONE);
+            historyEmptyView.setVisibility(VISIBLE);
+            historyEmptyView.setText(totalCount == 0 ? R.string.browser_history_empty : R.string.browser_history_no_match);
+        } else {
+            historyListView.setVisibility(VISIBLE);
+            historyEmptyView.setVisibility(GONE);
+        }
+    }
+
+    private void confirmClearHistory() {
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.browser_history)
+                .setMessage(R.string.browser_history_clear_confirm)
+                .setPositiveButton(R.string.confirm, (d, w) -> {
+                    prefs.clearHistory();
+                    refreshMainSummary();
+                    refreshFilteredHistory();
+                    Toast.makeText(context, R.string.browser_history_cleared, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    // ---- Full-screen Bookmarks Subpage ----
+
+    private void buildBookmarksPage() {
+        bookmarksPage = column(context);
+        bookmarksPage.setBackgroundColor(BACKGROUND);
+
+        bookmarksHeader = row(context);
+        bookmarksHeader.setBackgroundColor(TOP_BAR_BG);
+        bookmarksHeader.setElevation(dp(context, 1));
+        bookmarksHeader.setGravity(Gravity.CENTER_VERTICAL);
+        applyHeaderInsets(bookmarksHeader);
+
+        ImageButton backBtn = iconButton(context, Symbol.BACK, FOREGROUND);
+        backBtn.setOnClickListener(v -> showPage(PAGE_MAIN));
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
+        backLp.setMarginEnd(dp(context, 6));
+        bookmarksHeader.addView(backBtn, backLp);
+
+        bookmarksHeaderTitle = text(context, 16, FOREGROUND);
+        bookmarksHeaderTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        bookmarksHeader.addView(bookmarksHeaderTitle, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        bookmarksPage.addView(bookmarksHeader, new LinearLayout.LayoutParams(MATCH, WRAP));
+        bookmarksPage.addView(divider(context), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        ScrollView scroll = new ScrollView(context);
+        scroll.setFillViewport(true);
+        bookmarksListContainer = column(context);
+        bookmarksListContainer.setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 24));
+        scroll.addView(bookmarksListContainer, new FrameLayout.LayoutParams(MATCH, WRAP));
+
+        bookmarksPage.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+        addView(bookmarksPage, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    private void refreshBookmarksPage() {
+        bookmarksListContainer.removeAllViews();
+        List<BrowserPrefsStore.Bookmark> bookmarks = prefs.getBookmarks();
+        bookmarksHeaderTitle.setText(context.getString(R.string.settings_bookmarks) + " (" + bookmarks.size() + ")");
+
+        if (bookmarks.isEmpty()) {
+            TextView empty = text(context, 13, SECONDARY);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(context, 20), dp(context, 48), dp(context, 20), dp(context, 20));
+            empty.setText(R.string.browser_bookmarks_empty);
+            bookmarksListContainer.addView(empty, new LinearLayout.LayoutParams(MATCH, WRAP));
+            return;
+        }
+
+        for (int i = 0; i < bookmarks.size(); i++) {
+            BrowserPrefsStore.Bookmark bm = bookmarks.get(i);
+            LinearLayout rowLayout = row(context);
+            rowLayout.setGravity(Gravity.CENTER_VERTICAL);
+            rowLayout.setBackground(shape(context, PANEL, 14, BORDER));
+            rowLayout.setPadding(dp(context, 10), dp(context, 10), dp(context, 6), dp(context, 10));
+
+            int tintBg = ICON_TINTS[i % ICON_TINTS.length];
+            int tintFg = ICON_TEXT_COLORS[i % ICON_TEXT_COLORS.length];
+            String initial = bm.title.isEmpty() ? "W" : bm.title.substring(0, 1).toUpperCase(Locale.ROOT);
+
+            TextView badge = text(context, 14, tintFg);
+            badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            badge.setGravity(Gravity.CENTER);
+            badge.setText(initial);
+            badge.setBackground(shape(context, tintBg, 10, 0));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
+            badgeLp.setMarginEnd(dp(context, 10));
+            rowLayout.addView(badge, badgeLp);
+
+            LinearLayout info = column(context);
+            TextView rowTitle = text(context, 13, FOREGROUND);
+            rowTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            rowTitle.setSingleLine();
+            rowTitle.setEllipsize(TextUtils.TruncateAt.END);
+            rowTitle.setText(bm.title);
+            info.addView(rowTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+            TextView rowUrl = text(context, 11, SECONDARY);
+            rowUrl.setSingleLine();
+            rowUrl.setEllipsize(TextUtils.TruncateAt.END);
+            rowUrl.setText(bm.url);
+            LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            urlLp.topMargin = dp(context, 2);
+            info.addView(rowUrl, urlLp);
+
+            rowLayout.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+            ImageButton delBtn = iconButton(context, Symbol.CLOSE, SECONDARY);
+            delBtn.setOnClickListener(v -> {
+                prefs.removeBookmark(bm.url);
+                callbacks.onBrowserPrefsChanged(false);
+                refreshBookmarksPage();
+                refreshMainSummary();
+            });
+            rowLayout.addView(delBtn, new LinearLayout.LayoutParams(dp(context, 32), dp(context, 32)));
+
+            rowLayout.setOnClickListener(v -> callbacks.onOpenUrlInBrowser(bm.url));
+
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            if (i > 0) {
+                rLp.topMargin = dp(context, 8);
+            }
+            bookmarksListContainer.addView(rowLayout, rLp);
+        }
+    }
+
+    // ---- Helpers ----
+
+    private TextView buildSectionLabel(int resId) {
+        TextView tv = text(context, 12, SECONDARY);
+        tv.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        tv.setText(resId);
+        return tv;
+    }
+
+    private LinearLayout.LayoutParams sectionLabelLp(boolean withTopGap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = withTopGap ? dp(context, 18) : dp(context, 2);
+        lp.bottomMargin = dp(context, 8);
+        lp.setMarginStart(dp(context, 4));
+        return lp;
+    }
+
+    private LinearLayout buildCard() {
+        LinearLayout card = column(context);
+        card.setBackground(shape(context, PANEL, 16, BORDER));
+        return card;
+    }
+
+    private View buildInsetDivider() {
+        View d = divider(context);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, dp(context, 1));
+        lp.setMarginStart(dp(context, 14));
+        lp.setMarginEnd(dp(context, 14));
+        d.setLayoutParams(lp);
+        return d;
+    }
+
+    private View buildNavRow(String label, TextView trailingValue, Runnable onClick) {
+        LinearLayout r = row(context);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(context, 14), dp(context, 14), dp(context, 14), dp(context, 14));
+
+        TextView lbl = text(context, 14, FOREGROUND);
+        lbl.setText(label);
+        r.addView(lbl, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        r.addView(trailingValue, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        TextView chevron = text(context, 15, SECONDARY);
+        chevron.setText("›");
+        LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        chevLp.setMarginStart(dp(context, 8));
+        r.addView(chevron, chevLp);
+
+        r.setOnClickListener(v -> onClick.run());
+        return r;
+    }
+
+    private void hideKeyboard(View v) {
+        InputMethodManager imm = context.getSystemService(InputMethodManager.class);
+        if (imm != null && v != null) {
+            imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
+        }
+    }
+
+    private static String formatDisplayHost(String url) {
+        if (url == null || url.isBlank()) {
+            return "";
+        }
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host != null && !host.isBlank()) {
+                return host.startsWith("www.") ? host.substring(4) : host;
+            }
+        } catch (Exception ignored) {
+        }
+        return url;
+    }
+
+    private static String formatHistoryTime(long visitedAt) {
+        if (visitedAt <= 0L) {
+            return "";
+        }
+        long diffMs = Math.max(0L, System.currentTimeMillis() - visitedAt);
+        long minutes = diffMs / 60_000L;
+        if (minutes < 1) {
+            return "刚刚";
+        }
+        if (minutes < 60) {
+            return minutes + "分钟前";
+        }
+        long hours = minutes / 60L;
+        if (hours < 24) {
+            return hours + "小时前";
+        }
+        return new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(new Date(visitedAt));
+    }
+
+    private static final class HistoryHolder {
+        final LinearLayout rowLayout;
+        final TextView badge;
+        final TextView title;
+        final TextView meta;
+        final ImageButton removeBtn;
+
+        HistoryHolder(LinearLayout rowLayout, TextView badge, TextView title, TextView meta, ImageButton removeBtn) {
+            this.rowLayout = rowLayout;
+            this.badge = badge;
+            this.title = title;
+            this.meta = meta;
+            this.removeBtn = removeBtn;
+        }
+    }
+}

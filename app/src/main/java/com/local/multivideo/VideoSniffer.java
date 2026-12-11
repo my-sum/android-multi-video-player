@@ -4,7 +4,9 @@ import android.net.Uri;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
 
+import androidx.annotation.OptIn;
 import androidx.media3.common.MimeTypes;
+import androidx.media3.common.util.UnstableApi;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -294,6 +296,7 @@ final class VideoSniffer {
         return false;
     }
 
+    @OptIn(markerClass = UnstableApi.class)
     static String detectMimeFromUrl(Uri uri) {
         if (uri == null) {
             return null;
@@ -377,6 +380,7 @@ final class VideoSniffer {
                 || lowerPath.contains("/media/");
     }
 
+    @OptIn(markerClass = UnstableApi.class)
     static String normalizeMime(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;

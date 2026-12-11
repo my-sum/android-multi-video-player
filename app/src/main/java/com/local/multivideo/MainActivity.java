@@ -48,6 +48,7 @@ import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
 
 import java.util.ArrayList;
@@ -56,10 +57,13 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
-@UnstableApi
+@OptIn(markerClass = UnstableApi.class)
 public final class MainActivity extends Activity
-        implements VideoPane.StageCallbacks, BrowserWorkspaceView.Callbacks {
+        implements VideoPane.StageCallbacks, BrowserWorkspaceView.Callbacks, SettingsWorkspaceView.Callbacks {
     private static final int CAPACITY = 4;
+    private static final int MODE_BROWSER = 0;
+    private static final int MODE_PLAYER = 1;
+    private static final int MODE_SETTINGS = 2;
     private static final int PICK_VIDEOS = 1;
     private static final int REQ_NOTIFICATIONS = 2;
     private static final String ASKED_NOTIFICATIONS = "asked_notifications";
@@ -89,6 +93,7 @@ public final class MainActivity extends Activity
     private FrameLayout modeHost;
     private BrowserWorkspaceView browserWorkspace;
     private FrameLayout playerLayer;
+    private SettingsWorkspaceView settingsWorkspace;
     private LinearLayout bottomBar;
     private LinearLayout browserNavGroup;
     private ImageButton navBackBtn;
@@ -96,6 +101,7 @@ public final class MainActivity extends Activity
     private ImageButton navHomeBtn;
     private Button tabBrowserBtn;
     private Button tabPlayerBtn;
+    private Button tabSettingsBtn;
     private ImageButton bottomBarRevealChip;
     private FrameLayout webFullscreenHost;
     private View webCustomView;
@@ -119,7 +125,7 @@ public final class MainActivity extends Activity
     private boolean backCallbackRegistered;
     private final PlaylistStore.Listener playlistListener = () -> runOnUiThread(this::onPlaylistUpdated);
     private final OnBackInvokedCallback appBackCallback = this::handleSystemBack;
-    private boolean inPlayerMode;
+    private int appMode = MODE_BROWSER;
     private boolean showToolbar;
     private boolean showBottomBar;
     private boolean showControls;
@@ -182,7 +188,7 @@ public final class MainActivity extends Activity
         buildScreen();
         if (state != null) {
             restorePanes(state);
-            inPlayerMode = state.getBoolean("in_player_mode", false);
+            appMode = state.getInt("app_mode", state.getBoolean("in_player_mode", false) ? MODE_PLAYER : MODE_BROWSER);
         }
         syncAppModeUi();
         updateStageChrome();
@@ -209,7 +215,7 @@ public final class MainActivity extends Activity
     protected void onStart() {
         super.onStart();
         started = true;
-        if (inPlayerMode) {
+        if (appMode == MODE_PLAYER) {
             for (VideoPane pane : panes) {
                 pane.start();
             }
@@ -221,11 +227,13 @@ public final class MainActivity extends Activity
     @Override
     protected void onResume() {
         super.onResume();
-        if (inPlayerMode) {
+        if (appMode == MODE_PLAYER) {
             consumePendingBrowserVideos();
             updateAudioFocus();
-        } else if (browserWorkspace != null) {
+        } else if (appMode == MODE_BROWSER && browserWorkspace != null) {
             browserWorkspace.onHostResume();
+        } else if (appMode == MODE_SETTINGS && settingsWorkspace != null) {
+            settingsWorkspace.refresh();
         }
         applyImmersiveSystemBars();
         syncAppModeUi();
@@ -285,7 +293,7 @@ public final class MainActivity extends Activity
             saved.add(pane.save(stageWidth, stageHeight));
         }
         state.putParcelableArrayList("panes", saved);
-        state.putBoolean("in_player_mode", inPlayerMode);
+        state.putInt("app_mode", appMode);
     }
 
     private void restorePanes(Bundle state) {
@@ -392,6 +400,12 @@ public final class MainActivity extends Activity
         playerLayer.addView(sidebar, new FrameLayout.LayoutParams(initialSidebarWidth, MATCH, Gravity.END));
 
         modeHost.addView(playerLayer, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        // 3. Dedicated full-screen Settings & Browsing History workspace
+        settingsWorkspace = new SettingsWorkspaceView(this, this);
+        settingsWorkspace.setVisibility(View.GONE);
+        modeHost.addView(settingsWorkspace, new FrameLayout.LayoutParams(MATCH, MATCH));
+
         mainColumn.addView(modeHost, new LinearLayout.LayoutParams(MATCH, 0, 1f));
 
         // 3. Sleek hideable bottom navigation & mode switcher bar
@@ -436,7 +450,7 @@ public final class MainActivity extends Activity
 
         // Browser quick nav icons (shown in Browser mode)
         browserNavGroup = row(this);
-        int navSize = dp(this, 36);
+        int navSize = dp(this, 32);
         navBackBtn = iconButton(this, Symbol.BACK, FOREGROUND);
         navBackBtn.setContentDescription(getString(R.string.browser_back));
         navBackBtn.setOnClickListener(v -> browserWorkspace.goBack());
@@ -457,18 +471,31 @@ public final class MainActivity extends Activity
         // Spacer
         inner.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        // Mode switcher pills: 浏览 | 播放 (N)
+        // Mode switcher pills: 浏览 | 播放 (N) | 设置
+        int tabPadH = dp(this, 10);
         tabBrowserBtn = button(this, R.string.nav_tab_browser, true);
-        tabBrowserBtn.setOnClickListener(v -> switchAppMode(false));
-        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(WRAP, dp(this, 34));
-        tbLp.setMarginEnd(dp(this, 6));
+        tabBrowserBtn.setTextSize(12);
+        tabBrowserBtn.setPadding(tabPadH, 0, tabPadH, 0);
+        tabBrowserBtn.setOnClickListener(v -> switchAppMode(MODE_BROWSER));
+        LinearLayout.LayoutParams tbLp = new LinearLayout.LayoutParams(WRAP, dp(this, 32));
+        tbLp.setMarginEnd(dp(this, 5));
         inner.addView(tabBrowserBtn, tbLp);
 
         tabPlayerBtn = button(this, R.string.nav_tab_player, false);
-        tabPlayerBtn.setOnClickListener(v -> switchAppMode(true));
-        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(WRAP, dp(this, 34));
-        tpLp.setMarginEnd(dp(this, 6));
+        tabPlayerBtn.setTextSize(12);
+        tabPlayerBtn.setPadding(tabPadH, 0, tabPadH, 0);
+        tabPlayerBtn.setOnClickListener(v -> switchAppMode(MODE_PLAYER));
+        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(WRAP, dp(this, 32));
+        tpLp.setMarginEnd(dp(this, 5));
         inner.addView(tabPlayerBtn, tpLp);
+
+        tabSettingsBtn = button(this, R.string.nav_tab_settings, false);
+        tabSettingsBtn.setTextSize(12);
+        tabSettingsBtn.setPadding(tabPadH, 0, tabPadH, 0);
+        tabSettingsBtn.setOnClickListener(v -> switchAppMode(MODE_SETTINGS));
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(WRAP, dp(this, 32));
+        tsLp.setMarginEnd(dp(this, 4));
+        inner.addView(tabSettingsBtn, tsLp);
 
         // User-controlled hide bottom bar button
         ImageButton hideBottomBtn = iconButton(this, Symbol.HIDE_BAR, SECONDARY);
@@ -481,15 +508,29 @@ public final class MainActivity extends Activity
         return bar;
     }
 
-    private void switchAppMode(boolean toPlayer) {
-        if (inPlayerMode == toPlayer) {
+    private void switchAppMode(int targetMode) {
+        if (appMode == targetMode) {
+            if (targetMode == MODE_SETTINGS && settingsWorkspace != null) {
+                settingsWorkspace.handleBackPressed();
+            }
             return;
         }
-        inPlayerMode = toPlayer;
-        if (toPlayer) {
-            if (browserWorkspace != null) {
-                browserWorkspace.onHostPause();
+        int prevMode = appMode;
+        appMode = targetMode;
+
+        if (prevMode == MODE_BROWSER && browserWorkspace != null) {
+            browserWorkspace.onHostPause();
+        }
+        if (prevMode == MODE_PLAYER) {
+            closeSidebar();
+            handler.removeCallbacks(updateProgress);
+            for (VideoPane pane : panes) {
+                pane.setPlaying(false);
             }
+            abandonAudioFocus();
+        }
+
+        if (targetMode == MODE_PLAYER) {
             if (started) {
                 for (VideoPane pane : panes) {
                     pane.start();
@@ -499,17 +540,16 @@ public final class MainActivity extends Activity
             }
             consumePendingBrowserVideos();
             updateAudioFocus();
-        } else {
-            closeSidebar();
-            handler.removeCallbacks(updateProgress);
-            for (VideoPane pane : panes) {
-                pane.setPlaying(false);
-            }
-            abandonAudioFocus();
+        } else if (targetMode == MODE_BROWSER) {
             if (browserWorkspace != null) {
                 browserWorkspace.onHostResume();
             }
+        } else if (targetMode == MODE_SETTINGS) {
+            if (settingsWorkspace != null) {
+                settingsWorkspace.refresh();
+            }
         }
+
         syncAppModeUi();
         updateStageChrome();
         refreshSidebar();
@@ -517,18 +557,26 @@ public final class MainActivity extends Activity
     }
 
     private void syncAppModeUi() {
+        boolean inBrowser = appMode == MODE_BROWSER;
+        boolean inPlayer = appMode == MODE_PLAYER;
+        boolean inSettings = appMode == MODE_SETTINGS;
+
         if (browserWorkspace != null) {
-            browserWorkspace.setVisibility(inPlayerMode ? View.GONE : View.VISIBLE);
+            browserWorkspace.setVisibility(inBrowser ? View.VISIBLE : View.GONE);
         }
         if (playerLayer != null) {
-            playerLayer.setVisibility(inPlayerMode ? View.VISIBLE : View.GONE);
+            playerLayer.setVisibility(inPlayer ? View.VISIBLE : View.GONE);
+        }
+        if (settingsWorkspace != null) {
+            settingsWorkspace.setVisibility(inSettings ? View.VISIBLE : View.GONE);
         }
         if (browserNavGroup != null) {
-            browserNavGroup.setVisibility(inPlayerMode ? View.GONE : View.VISIBLE);
+            browserNavGroup.setVisibility(inBrowser ? View.VISIBLE : View.GONE);
         }
-        if (tabBrowserBtn != null && tabPlayerBtn != null) {
-            styleModeTabButton(tabBrowserBtn, !inPlayerMode);
-            styleModeTabButton(tabPlayerBtn, inPlayerMode);
+        if (tabBrowserBtn != null && tabPlayerBtn != null && tabSettingsBtn != null) {
+            styleModeTabButton(tabBrowserBtn, inBrowser);
+            styleModeTabButton(tabPlayerBtn, inPlayer);
+            styleModeTabButton(tabSettingsBtn, inSettings);
             int count = playlistStore == null ? 0 : playlistStore.size();
             tabPlayerBtn.setText(count > 0
                     ? getString(R.string.nav_tab_player_count, count)
@@ -556,7 +604,7 @@ public final class MainActivity extends Activity
         if (bottomBar == null || bottomBarRevealChip == null) {
             return;
         }
-        boolean playerImmersive = inPlayerMode && !panes.isEmpty() && !showToolbar;
+        boolean playerImmersive = appMode == MODE_PLAYER && !panes.isEmpty() && !showToolbar;
         boolean visible = showBottomBar && !playerImmersive && webCustomView == null;
         bottomBar.setVisibility(visible ? View.VISIBLE : View.GONE);
 
@@ -704,6 +752,9 @@ public final class MainActivity extends Activity
         if (browserWorkspace != null) {
             browserWorkspace.updateSafeInsets(safeLeft, safeTop, safeRight);
         }
+        if (settingsWorkspace != null) {
+            settingsWorkspace.updateSafeInsets(safeLeft, safeTop, safeRight);
+        }
         if (bottomBar != null) {
             bottomBar.setPadding(safeLeft, 0, safeRight, safeBottom);
         }
@@ -746,12 +797,13 @@ public final class MainActivity extends Activity
             return;
         }
         controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-        boolean darkCanvasTop = webCustomView != null || (inPlayerMode && !panes.isEmpty());
+        boolean inPlayer = appMode == MODE_PLAYER;
+        boolean darkCanvasTop = webCustomView != null || (inPlayer && !panes.isEmpty());
         int lightFlags = 0;
         if (!darkCanvasTop) {
             lightFlags |= WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
         }
-        if (webCustomView == null && (!inPlayerMode || panes.isEmpty() || showBottomBar)) {
+        if (webCustomView == null && (!inPlayer || panes.isEmpty() || showBottomBar)) {
             lightFlags |= WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         }
         controller.setSystemBarsAppearance(
@@ -759,7 +811,7 @@ public final class MainActivity extends Activity
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                         | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
 
-        boolean immersive = webCustomView != null || (inPlayerMode && !panes.isEmpty() && !showToolbar);
+        boolean immersive = webCustomView != null || (inPlayer && !panes.isEmpty() && !showToolbar);
         if (immersive) {
             controller.hide(WindowInsets.Type.systemBars());
         } else {
@@ -915,7 +967,7 @@ public final class MainActivity extends Activity
         actions.addView(choose, chooseLayout);
 
         Button browseWeb = button(this, R.string.add_web_videos, false);
-        browseWeb.setOnClickListener(view -> switchAppMode(false));
+        browseWeb.setOnClickListener(view -> switchAppMode(MODE_BROWSER));
         browseWeb.setMinimumWidth(dp(this, 132));
         actions.addView(browseWeb, new LinearLayout.LayoutParams(WRAP, actionHeight));
         card.addView(actions, actionsLayout);
@@ -934,7 +986,7 @@ public final class MainActivity extends Activity
 
     private ImageView logo() {
         ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_launcher);
+        icon.setImageResource(R.drawable.ic_duoniao_logo);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return icon;
     }
@@ -1524,7 +1576,7 @@ public final class MainActivity extends Activity
             @Override
             public void onOpenWebBrowser() {
                 closeSidebar();
-                switchAppMode(false);
+                switchAppMode(MODE_BROWSER);
             }
 
             @Override
@@ -1605,12 +1657,19 @@ public final class MainActivity extends Activity
             onHideWebCustomView();
             return;
         }
-        if (inPlayerMode) {
+        if (appMode == MODE_PLAYER) {
             if (sidebar != null && sidebar.isOpen()) {
                 closeSidebar();
             } else {
-                switchAppMode(false);
+                switchAppMode(MODE_BROWSER);
             }
+            return;
+        }
+        if (appMode == MODE_SETTINGS) {
+            if (settingsWorkspace != null && settingsWorkspace.handleBackPressed()) {
+                return;
+            }
+            switchAppMode(MODE_BROWSER);
             return;
         }
         if (browserWorkspace != null && browserWorkspace.handleBackPressed()) {
@@ -1640,23 +1699,71 @@ public final class MainActivity extends Activity
     public void onVideosKept(int newlyAdded, boolean openPlayerNow) {
         syncAppModeUi();
         if (openPlayerNow) {
-            switchAppMode(true);
+            switchAppMode(MODE_PLAYER);
         }
-    }
-
-    @Override
-    public void onRequestLocalVideos() {
-        openVideoPicker();
-    }
-
-    @Override
-    public void onRequestPasteLinks() {
-        showPasteLinksDialog();
     }
 
     @Override
     public void onToggleBottomBarRequested() {
         setBottomBarVisible(!showBottomBar);
+    }
+
+    @Override
+    public void onOpenSettingsRequested(boolean openHistoryDirectly) {
+        switchAppMode(MODE_SETTINGS);
+        if (openHistoryDirectly && settingsWorkspace != null) {
+            settingsWorkspace.openHistorySubpage();
+        }
+    }
+
+    // ---- SettingsWorkspaceView.Callbacks ----
+
+    @Override
+    public void onOpenUrlInBrowser(String url) {
+        switchAppMode(MODE_BROWSER);
+        if (browserWorkspace != null) {
+            browserWorkspace.openUrl(url);
+        }
+    }
+
+    @Override
+    public void onBrowserPrefsChanged(boolean reloadUa) {
+        if (browserWorkspace != null) {
+            browserWorkspace.onExternalPrefsChanged(reloadUa);
+        }
+    }
+
+    @Override
+    public boolean isShowBottomBar() {
+        return showBottomBar;
+    }
+
+    @Override
+    public boolean isShowControls() {
+        return showControls;
+    }
+
+    @Override
+    public boolean isShowTitles() {
+        return showTitles;
+    }
+
+    @Override
+    public boolean isSnapToEdges() {
+        return snapToEdges;
+    }
+
+    @Override
+    public boolean isAlwaysShowResize() {
+        return alwaysShowResize;
+    }
+
+    @Override
+    public void onDisplaySettingChanged(boolean showBottomBarVal, boolean showControlsVal,
+                                        boolean showTitlesVal, boolean snapToEdgesVal,
+                                        boolean alwaysShowResizeVal) {
+        setBottomBarVisible(showBottomBarVal);
+        applyDisplaySettings(showControlsVal, showTitlesVal, snapToEdgesVal, alwaysShowResizeVal);
     }
 
     @Override
@@ -1694,7 +1801,7 @@ public final class MainActivity extends Activity
     }
 
     private void onPlaylistUpdated() {
-        if (started && inPlayerMode) {
+        if (started && appMode == MODE_PLAYER) {
             consumePendingBrowserVideos();
         }
         updateStageChrome();
@@ -1785,7 +1892,7 @@ public final class MainActivity extends Activity
             if (addMenu != null) {
                 addMenu.dismiss();
             }
-            switchAppMode(false);
+            switchAppMode(MODE_BROWSER);
         });
         LinearLayout.LayoutParams webLp = new LinearLayout.LayoutParams(MATCH, dp(this, 38));
         webLp.bottomMargin = dp(this, 8);
@@ -1907,8 +2014,8 @@ public final class MainActivity extends Activity
             }
         }
         addLocalVideos(selection);
-        if (!inPlayerMode && !selection.isEmpty()) {
-            switchAppMode(true);
+        if (appMode != MODE_PLAYER && !selection.isEmpty()) {
+            switchAppMode(MODE_PLAYER);
         }
     }
 
@@ -2026,7 +2133,7 @@ public final class MainActivity extends Activity
     }
 
     private void updateAudioFocus() {
-        if (!started || !inPlayerMode || panes.stream().noneMatch(VideoPane::wantsAudio)) {
+        if (!started || appMode != MODE_PLAYER || panes.stream().noneMatch(VideoPane::wantsAudio)) {
             abandonAudioFocus();
         } else if (!audioFocusRequested) {
             int result = audioManager.requestAudioFocus(audioFocusRequest);
@@ -2086,7 +2193,7 @@ public final class MainActivity extends Activity
     }
 
     private void updateScreenAwake() {
-        root.setKeepScreenOn(started && ((inPlayerMode && panes.stream().anyMatch(VideoPane::keepsScreenAwake))
+        root.setKeepScreenOn(started && ((appMode == MODE_PLAYER && panes.stream().anyMatch(VideoPane::keepsScreenAwake))
                 || webCustomView != null));
     }
 

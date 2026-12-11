@@ -25,12 +25,25 @@ final class BrowserPrefsStore {
         }
     }
 
+    static final class HistoryEntry {
+        final String title;
+        final String url;
+        final long visitedAt;
+
+        HistoryEntry(String title, String url, long visitedAt) {
+            this.title = title;
+            this.url = url;
+            this.visitedAt = visitedAt;
+        }
+    }
+
     static final int ENGINE_BING = 0;
     static final int ENGINE_BAIDU = 1;
     static final int ENGINE_GOOGLE = 2;
 
     private static final String PREFS = "browser_workspace_prefs";
     private static final String KEY_BOOKMARKS = "bookmarks_v1";
+    private static final String KEY_HISTORY_LEGACY = "history_v1";
     private static final String KEY_ENGINE = "search_engine";
     private static final String KEY_DESKTOP_UA = "desktop_ua";
     private static final String KEY_AD_BLOCK = "ad_block";
@@ -38,9 +51,12 @@ final class BrowserPrefsStore {
     private static final String KEY_BUBBLE_Y = "bubble_y_ratio";
 
     private final SharedPreferences prefs;
+    private final BrowserHistoryStore historyStore;
 
     BrowserPrefsStore(Context context) {
         this.prefs = context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        this.historyStore = BrowserHistoryStore.get(context);
+        migrateLegacyHistoryIfNeeded();
     }
 
     int getSearchEngine() {
@@ -174,6 +190,64 @@ final class BrowserPrefsStore {
             }
         }
         prefs.edit().putString(KEY_BOOKMARKS, array.toString()).apply();
+    }
+
+    List<HistoryEntry> getHistory() {
+        return searchHistory(null);
+    }
+
+    List<HistoryEntry> getRecentHistory(int limit) {
+        return toHistoryEntries(historyStore.getRecent(limit));
+    }
+
+    List<HistoryEntry> searchHistory(String keyword) {
+        return toHistoryEntries(historyStore.search(keyword));
+    }
+
+    int getHistoryCount() {
+        return historyStore.count();
+    }
+
+    void recordHistory(String title, String url) {
+        historyStore.record(title, url);
+    }
+
+    void removeHistory(String url) {
+        historyStore.remove(url);
+    }
+
+    void clearHistory() {
+        historyStore.clear();
+    }
+
+    private void migrateLegacyHistoryIfNeeded() {
+        String raw = prefs.getString(KEY_HISTORY_LEGACY, null);
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = array.length() - 1; i >= 0; i--) {
+                JSONObject obj = array.optJSONObject(i);
+                if (obj == null) {
+                    continue;
+                }
+                String url = obj.optString("url", "");
+                if (!url.isBlank()) {
+                    historyStore.record(obj.optString("title", ""), url, obj.optLong("visitedAt", 0L));
+                }
+            }
+        } catch (JSONException ignored) {
+        }
+        prefs.edit().remove(KEY_HISTORY_LEGACY).apply();
+    }
+
+    private static List<HistoryEntry> toHistoryEntries(List<BrowserHistoryStore.Entry> entries) {
+        List<HistoryEntry> list = new ArrayList<>(entries.size());
+        for (BrowserHistoryStore.Entry e : entries) {
+            list.add(new HistoryEntry(e.title, e.url, e.visitedAt));
+        }
+        return list;
     }
 
     private static List<Bookmark> defaultBookmarks() {

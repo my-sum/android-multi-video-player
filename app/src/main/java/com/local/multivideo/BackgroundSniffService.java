@@ -230,7 +230,7 @@ public final class BackgroundSniffService extends Service {
 
     private Notification buildProgressNotification(String text) {
         return new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_stat_duoniao)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setOngoing(true)
@@ -255,7 +255,7 @@ public final class BackgroundSniffService extends Service {
             text = getString(R.string.sniff_notif_failed);
         }
         Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_launcher)
+                .setSmallIcon(R.drawable.ic_stat_duoniao)
                 .setContentTitle(getString(R.string.app_name))
                 .setContentText(text)
                 .setAutoCancel(true)
