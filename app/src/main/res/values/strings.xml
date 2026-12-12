@@ -337,4 +337,6 @@
     <string name="filter_terms">标题关键词</string>
     <string name="filter_hosts">域名，如 example.com</string>
     <string name="filter_hint">每项用逗号或空格分隔。勾选分类会按其匹配词屏蔽。不影响待播和已存档视频，清空规则可恢复显示。</string>
+    <string name="related_videos">相关推荐 · 从发现、分类与待播中查找</string>
+    <string name="no_related">暂未找到相关视频。先添加更多视频、存入分类或使用自动发现。</string>
 </resources>

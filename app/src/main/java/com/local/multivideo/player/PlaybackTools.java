@@ -326,12 +326,14 @@ final class PlaybackTools {
                         ? R.string.disable_swipe : R.string.enable_swipe),
                         context.getString(R.string.play_speed) + " · " + pane.speed() + "×",
                         context.getString(group.containsKey(pane) ? R.string.sync_edit : R.string.sync_link),
-                        context.getString(loops.containsKey(pane) ? R.string.loop_active : R.string.loop_ab)}, (d, i) -> {
+                        context.getString(loops.containsKey(pane) ? R.string.loop_active : R.string.loop_ab),
+                        context.getString(R.string.related_videos)}, (d, i) -> {
                     if (i == 0) toggleSolo(pane);
                     else if (i == 1) toggleSwipe();
                     else if (i == 2) chooseSpeed(pane);
                     else if (i == 3) configureGroup(pane);
-                    else editLoop(pane);
+                    else if (i == 4) editLoop(pane);
+                    else com.local.multivideo.discovery.DiscoverySuggestions.show(context, pane.getSource());
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
