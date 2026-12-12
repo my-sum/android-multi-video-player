@@ -96,6 +96,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             for (VideoPane pane : panes) {
                 pane.updateProgress();
             }
+            playbackTools.tick();
             handler.postDelayed(this, 250);
         }
     };
@@ -1443,6 +1444,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     private void replacePane(VideoPane pane, VideoSource source, boolean playNow) {
         linkRefresher.cancelForTag(pane);
+        playbackTools.onReplacing(pane);
         pane.replaceSource(source);
         if (playNow) pane.setPlaying(true);
         refreshSidebar();

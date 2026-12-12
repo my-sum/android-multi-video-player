@@ -283,4 +283,14 @@
     <string name="enable_swipe">开启上下滑动换片</string>
     <string name="disable_swipe">关闭上下滑动换片</string>
     <string name="no_more_sources">没有其他未上屏的视频</string>
+    <string name="play_speed">播放倍速</string>
+    <string name="sync_unavailable">请选择至少两路已加载且可拖动进度的点播视频</string>
+    <string name="sync_master">以 %1$s 为主画面</string>
+    <string name="sync_link">联动播放与时间偏移</string>
+    <string name="sync_edit">调整联动 · 已同步</string>
+    <string name="offset_ms">偏移毫秒</string>
+    <string name="sync_hint">勾选要联动的窗格。输入相对主画面的毫秒数，正数提前，负数延后。拖动、倍速和播放暂停均同步。</string>
+    <string name="sync_ready">已联动选中的窗格</string>
+    <string name="sync_off">取消联动</string>
+    <string name="offset_invalid">时间偏移超出可播放范围</string>
 </resources>

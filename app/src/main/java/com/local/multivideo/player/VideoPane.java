@@ -138,6 +138,21 @@ final class VideoPane {
 
     private ExoPlayer player;
     private PlaybackTools tools;
+    private float speed = 1f;
+
+    float speed() { return speed; }
+
+    void setSpeed(float rate) {
+        speed = rate;
+        if (player != null) player.setPlaybackSpeed(rate);
+    }
+
+    boolean canLink() {
+        return player != null && player.getPlayerError() == null && !player.isCurrentMediaItemLive()
+                && player.isCurrentMediaItemSeekable() && durationMs() > 0;
+    }
+
+    boolean advancing() { return player != null && player.isPlaying() && !scrubbing; }
     private boolean playbackReported;
     private boolean ended;
     private long knownDuration;
@@ -262,7 +277,8 @@ final class VideoPane {
         playButton = iconButton(context, Symbol.PLAY, ACCENT);
         playButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
-            setPlaying(!isPlayRequested());
+            if (tools != null) tools.play(this, !isPlayRequested());
+            else setPlaying(!isPlayRequested());
             scheduleOverlayHide();
         });
         controls.addView(playButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
@@ -921,6 +937,7 @@ final class VideoPane {
                 .setAudioAttributes(MEDIA_AUDIO, false)
                 .build();
         applyAudio();
+        player.setPlaybackSpeed(speed);
         ExoPlayer current = player;
         player.addListener(new Player.Listener() {
             @Override
@@ -1336,7 +1353,9 @@ final class VideoPane {
 
     private void seekToProgress() {
         if (player != null && progress.isEnabled()) {
-            player.seekTo(progressPosition(player.getDuration()));
+            long target = progressPosition(player.getDuration());
+            if (tools != null) tools.seek(this, target);
+            else seekToMs(target);
         }
     }
 
