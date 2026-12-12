@@ -71,7 +71,7 @@ final class PlaybackTools {
             Map<VideoPane, Loop> requested = new LinkedHashMap<>();
             for (VideoPane p : targets(pane)) {
                 long offset = group.getOrDefault(p, 0L) - group.getOrDefault(pane, 0L);
-                if (from < 0 || to < from + 500 || from + offset < 0 || to + offset > p.durationMs()) {
+                if (!PlaybackRange.master(p.durationMs()).acceptsLoop(from + offset, to + offset)) {
                     end.setError(context.getString(R.string.loop_invalid));
                     return;
                 }
@@ -119,8 +119,17 @@ final class PlaybackTools {
         }
     }
 
+    private static PlaybackRange sharedRange(VideoPane leader, Map<VideoPane, Long> offsets) {
+        PlaybackRange range = PlaybackRange.master(leader.durationMs());
+        for (var entry : offsets.entrySet()) {
+            range = range.intersect(entry.getKey().durationMs(), entry.getValue());
+        }
+        return range;
+    }
+
     void seek(VideoPane pane, long target) {
         long base = target - group.getOrDefault(pane, 0L);
+        if (group.containsKey(pane)) base = sharedRange(master, group).seek(base);
         for (VideoPane other : targets(pane)) {
             other.seekToMs(base + group.getOrDefault(other, 0L));
         }
@@ -128,7 +137,8 @@ final class PlaybackTools {
 
     void play(VideoPane pane, boolean playing) {
         if (playing && group.containsKey(pane)) {
-            seek(master, master.hasEnded() ? 0 : master.positionMs());
+            PlaybackRange range = sharedRange(master, group);
+            seek(master, master.hasEnded() ? range.start() : range.resume(master.positionMs()));
         }
         for (VideoPane other : targets(pane)) other.setPlaying(playing);
     }
@@ -143,8 +153,17 @@ final class PlaybackTools {
                 for (VideoPane linked : targets(p)) linked.setPlaying(true);
             }
         }
+        if (master == null) return;
+        PlaybackRange range = sharedRange(master, group);
+        if (!loops.containsKey(master) && (master.hasEnded() || master.positionMs() >= range.end())) {
+            if (group.keySet().stream().anyMatch(VideoPane::isPlayRequested)) {
+                play(master, false);
+                seek(master, range.end());
+            }
+            return;
+        }
         long now = android.os.SystemClock.elapsedRealtime();
-        if (master == null || !master.advancing() || now - lastCorrection < 1200) return;
+        if (!master.advancing() || now - lastCorrection < 1200) return;
         lastCorrection = now;
         for (VideoPane other : group.keySet()) {
             if (other == master || !other.advancing()) continue;
@@ -211,13 +230,18 @@ final class PlaybackTools {
                         Toast.makeText(context, R.string.sync_unavailable, Toast.LENGTH_SHORT).show();
                         return;
                     }
+                    if (!sharedRange(leader, selected).playable()) {
+                        Toast.makeText(context, R.string.offset_invalid, Toast.LENGTH_SHORT).show();
+                        return;
+                    }
                     group.clear();
                     selected.keySet().forEach(loops::remove);
                     group.putAll(selected);
                     master = leader;
                     for (VideoPane p : selected.keySet()) p.setSpeed(leader.speed());
-                    seek(leader, leader.positionMs());
-                    play(leader, leader.isPlayRequested());
+                    boolean playing = leader.isPlayRequested();
+                    if (!playing) seek(leader, leader.positionMs());
+                    play(leader, playing);
                     Toast.makeText(context, R.string.sync_ready, Toast.LENGTH_SHORT).show();
                 }).show();
     }
@@ -238,9 +262,9 @@ final class PlaybackTools {
     }
 
     void setAllPlaying(boolean playing) {
-        if (playing && master != null) seek(master, master.hasEnded() ? 0 : master.positionMs());
+        if (master != null) play(master, playing);
         for (VideoPane pane : panes) {
-            pane.setPlaying(playing);
+            if (!group.containsKey(pane)) pane.setPlaying(playing);
         }
     }
 

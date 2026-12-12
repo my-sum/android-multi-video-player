@@ -267,7 +267,7 @@
     <string name="sync_link">联动播放与时间偏移</string>
     <string name="sync_edit">调整联动 · 已同步</string>
     <string name="offset_ms">偏移毫秒</string>
-    <string name="sync_hint">勾选要联动的窗格。输入相对主画面的毫秒数，正数提前，负数延后。拖动、倍速和播放暂停均同步。</string>
+    <string name="sync_hint">勾选要联动的窗格。输入相对主画面的毫秒数，正数提前，负数延后。只播放各路重叠的时间段，同步拖动、倍速和播放暂停。</string>
     <string name="sync_ready">已联动选中的窗格</string>
     <string name="sync_off">取消联动</string>
     <string name="offset_invalid">时间偏移超出可播放范围</string>
