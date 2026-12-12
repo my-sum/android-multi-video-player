@@ -300,4 +300,7 @@
     <string name="loop_to">终点 B（秒）</string>
     <string name="loop_off">关闭循环</string>
     <string name="loop_invalid">区间须至少 0.5 秒，且在各联动视频的时长内</string>
+    <string name="watch_history">播放历史 · 继续观看</string>
+    <string name="watch_empty">实际播放视频后，这里会显示最近 100 条观看记录。</string>
+    <string name="clear_watch_history">清空播放历史和断点？已保存的画布不受影响。</string>
 </resources>

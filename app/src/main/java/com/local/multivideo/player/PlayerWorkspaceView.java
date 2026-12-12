@@ -97,6 +97,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 pane.updateProgress();
             }
             playbackTools.tick();
+            if (android.os.SystemClock.elapsedRealtime() >= nextCheckpoint) {
+                nextCheckpoint = android.os.SystemClock.elapsedRealtime() + 5000;
+                panes.forEach(history::record);
+            }
             handler.postDelayed(this, 250);
         }
     };
@@ -109,6 +113,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private final CategoryArchiveStore categoryArchiveStore;
     private final VideoLinkRefresher linkRefresher;
     private final PlaybackTools playbackTools;
+    private final WatchHistory history;
+    private long nextCheckpoint;
     private final PlaylistStore.Listener playlistListener = () -> handler.post(this::onPlaylistUpdated);
     private final DiscoveryStore.Listener discoveryListener = () -> handler.post(this::onDiscoveryUpdated);
     private final DiscoveryConfigStore.Listener discoveryConfigListener = () -> handler.post(this::refreshSidebar);
@@ -192,6 +198,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         categoryArchiveStore = CategoryArchiveStore.get(context);
         linkRefresher = new VideoLinkRefresher(context);
         playbackTools = new PlaybackTools(context, panes);
+        history = new WatchHistory(context);
         BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
 
         int gap = dp(context, compact ? 8 : 12);
@@ -236,7 +243,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         addView(snapGuide, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         empty = createEmptyState(actionHeight, gap);
-        addView(empty, new FrameLayout.LayoutParams(MATCH, MATCH));
+        android.widget.ScrollView emptyScroll = new android.widget.ScrollView(context);
+        emptyScroll.setFillViewport(true);
+        emptyScroll.addView(empty);
+        addView(emptyScroll, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         floatingToolbar = buildFloatingToolbar();
         FrameLayout.LayoutParams toolbarLayout = new FrameLayout.LayoutParams(
@@ -337,6 +347,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     public void onHostStop() {
+        panes.forEach(history::record);
         hostStarted = false;
         handler.removeCallbacks(updateProgress);
         if (displayMenu != null) {
@@ -376,6 +387,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     public void onWorkspaceExited() {
+        panes.forEach(history::record);
         active = false;
         closeSidebar();
         handler.removeCallbacks(updateProgress);
@@ -709,13 +721,22 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
 
         menuAction(panel, R.string.pt_tools, () -> playbackTools.show(selectedPane));
+        menuAction(panel, R.string.watch_history, this::showHistory);
         android.widget.ScrollView scroll = new android.widget.ScrollView(context);
         scroll.addView(panel);
         displayMenu = panelPopup(scroll, 236);
         int available = getHeight() - safeTop - toolbarHeight - dp(context, 26);
-        if (available > 0) displayMenu.setHeight(Math.min(available, dp(context, 472)));
+        if (available > 0) displayMenu.setHeight(Math.min(available, dp(context, 526)));
         displayMenu.setOnDismissListener(() -> displayMenu = null);
         displayMenu.showAsDropDown(anchor, 0, dp(context, 8), Gravity.END);
+    }
+
+    private void showHistory() {
+        panes.forEach(history::record);
+        history.show(context, source -> {
+            VideoSource current = playlistStore.findById(source.id);
+            playlistStore.addOrStage(current == null ? source : current);
+        });
     }
 
     private void menuAction(LinearLayout panel, int label, Runnable action) {
@@ -778,6 +799,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         LinearLayout.LayoutParams plLayout = new LinearLayout.LayoutParams(WRAP, dp(context, 38));
         plLayout.topMargin = dp(context, 12);
         card.addView(emptyPlaylistButton, plLayout);
+        menuAction(card, R.string.watch_history, this::showHistory);
 
         LinearLayout.LayoutParams cardLayout = new LinearLayout.LayoutParams(
                 compact ? WRAP : MATCH, WRAP);
@@ -794,7 +816,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     private void updateStageChrome() {
         boolean hasVideos = !panes.isEmpty();
-        empty.setVisibility(hasVideos ? View.GONE : View.VISIBLE);
+        ((View) empty.getParent()).setVisibility(hasVideos ? View.GONE : View.VISIBLE);
         stage.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
         floatingToolbar.setVisibility(hasVideos && showToolbar ? View.VISIBLE : View.GONE);
         revealPill.setVisibility(hasVideos && !showToolbar ? View.VISIBLE : View.GONE);
@@ -1381,6 +1403,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     @Override
     public void onActualPlayback(VideoPane pane) {
         if (!panes.contains(pane)) return;
+        history.begin(pane);
         for (DiscoveredVideo candidate : discoveryStore.getActiveItems()) {
             if (candidate.source != null && candidate.source.id.equals(pane.getSource().id)
                     && candidate.status == DiscoveredVideo.Status.UNWATCHED) {
@@ -1444,8 +1467,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     private void replacePane(VideoPane pane, VideoSource source, boolean playNow) {
         linkRefresher.cancelForTag(pane);
+        history.record(pane);
         playbackTools.onReplacing(pane);
         pane.replaceSource(source);
+        pane.seekToMs(history.resumeAt(source));
         if (playNow) pane.setPlaying(true);
         refreshSidebar();
     }
@@ -1774,6 +1799,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 showControls, showTitles, alwaysShowResize,
                 this::onPlaybackChanged, this::remove, this);
         pane.setTools(playbackTools);
+        pane.seekToMs(history.resumeAt(source));
         pane.setAudioFocus(focusVolume, focusSuspended);
         return pane;
     }
@@ -1856,6 +1882,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             setSelectedPane(null);
         }
         linkRefresher.cancelForTag(pane);
+        history.record(pane);
         panes.remove(pane);
         playbackTools.onPanesChanged();
         pane.stop();
