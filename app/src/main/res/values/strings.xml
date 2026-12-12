@@ -316,4 +316,6 @@
     <string name="canvas_hint">离开播放页时自动记录上次画布。也可以将常用组合单独命名保存。</string>
     <string name="layout_title">画布布局 · 横竖屏独立记忆</string>
     <string name="preview_video">静音预览 %1$s</string>
+    <string name="share_temporary">有 %1$d 个视频只有临时读取权限，尚未加入。请在系统文件选择器中重新选择这些文件，以便下次也能播放。</string>
+    <string name="share_permission_failed">仍有 %1$d 个视频未获长期读取权限，已跳过。</string>
 </resources>

@@ -26,7 +26,12 @@ public final class ShareQueueActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null && savedInstanceState.getBoolean("picking")) {
+            picking = true;
+            return;
+        }
         handleIncomingIntent(getIntent());
+        if (waiting) return;
         finish();
         overridePendingTransition(0, 0);
     }
@@ -124,19 +129,67 @@ public final class ShareQueueActivity extends Activity {
         toast(R.string.share_sniffing_background);
     }
 
+    private boolean waiting;
+    private boolean picking;
+    private static final int GRANT_READ = 161;
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("picking", picking);
+    }
+
+    private void requestPermanentAccess(int missing) {
+        waiting = true;
+        new android.app.AlertDialog.Builder(this)
+                .setMessage(getString(R.string.share_temporary, missing))
+                .setPositiveButton(R.string.choose_videos, (d, w) -> {
+                    picking = true;
+                    try {
+                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType("video/*")
+                                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), GRANT_READ);
+                    } catch (android.content.ActivityNotFoundException e) {
+                        toast(R.string.picker_missing);
+                        finish();
+                    }
+                }).setNegativeButton(R.string.cancel, (d, w) -> finish())
+                .setOnCancelListener(d -> finish()).show();
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == GRANT_READ && result == RESULT_OK && data != null) {
+            List<Uri> uris = extractSharedUris(data);
+            if (data.getData() != null && !uris.contains(data.getData())) uris.add(data.getData());
+            addLocalUris(PlaylistStore.get(this), uris);
+        }
+        finish();
+    }
+
     private void addLocalUris(PlaylistStore store, List<Uri> uris) {
         if (uris.isEmpty()) {
             toast(R.string.share_invalid_link);
             return;
         }
+        int missing = 0;
         List<VideoSource> sources = new ArrayList<>(uris.size());
         for (Uri uri : uris) {
             try {
                 getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (SecurityException ignored) {
+                sources.add(VideoSource.local(uri, queryDisplayName(uri)));
+            } catch (SecurityException | IllegalArgumentException error) {
+                missing++;
             }
-            sources.add(VideoSource.local(uri, queryDisplayName(uri)));
         }
+        if (missing > 0) {
+            if (picking) toast(R.string.share_permission_failed, missing);
+            else requestPermanentAccess(missing);
+        }
+        if (sources.isEmpty()) return;
         List<VideoSource> added = store.addAll(sources, true);
         if (!added.isEmpty()) {
             toast(R.string.share_added_fast, store.size());

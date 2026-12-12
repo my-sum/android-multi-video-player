@@ -27,7 +27,6 @@
             android:excludeFromRecents="true"
             android:exported="true"
             android:label="@string/share_add_label"
-            android:noHistory="true"
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
