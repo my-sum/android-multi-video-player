@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.sniffer;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
@@ -13,6 +13,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import com.local.multivideo.core.VideoSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -37,8 +39,8 @@ import java.util.concurrent.Executors;
  *   inside shouldInterceptRequest so only HTML/JS/API/video-manifest requests use bandwidth
  * - Fast non-resetting settle after first video hit + early stop after page load
  */
-final class PageVideoSniffer {
-    interface Listener {
+public final class PageVideoSniffer {
+    public interface Listener {
         void onHitsUpdated(List<VideoSource> hits);
         void onCompleted(List<VideoSource> hits, boolean timedOut);
     }
@@ -104,14 +106,14 @@ final class PageVideoSniffer {
     private final Runnable delayedProbe2 = this::triggerDomProbe;
     private final Runnable delayedProbe3 = this::triggerDomProbe;
 
-    PageVideoSniffer(Context context) {
+    public PageVideoSniffer(Context context) {
         this.appContext = context.getApplicationContext();
     }
 
     /**
      * Pre-initializes Chromium WebView while idle so the first user tap has zero cold-start lag.
      */
-    void warmUp() {
+    public void warmUp() {
         mainHandler.post(() -> {
             if (hiddenWebView == null) {
                 try {
@@ -122,7 +124,7 @@ final class PageVideoSniffer {
         });
     }
 
-    void sniff(String url, String titleHint, Map<String, String> headers, Listener listener) {
+    public void sniff(String url, String titleHint, Map<String, String> headers, Listener listener) {
         cancel();
         if (url == null || url.isBlank()) {
             if (listener != null) {
@@ -180,7 +182,7 @@ final class PageVideoSniffer {
         });
     }
 
-    void cancel() {
+    public void cancel() {
         activeSessionId++;
         running = false;
         settleScheduled = false;
@@ -195,7 +197,7 @@ final class PageVideoSniffer {
         }
     }
 
-    void destroy() {
+    public void destroy() {
         cancel();
         if (hiddenWebView != null) {
             try {
@@ -476,6 +478,9 @@ final class PageVideoSniffer {
         }
         Listener listener = activeListener;
         activeListener = null;
+        if (!activeHits.isEmpty()) {
+            VideoSniffer.flushCookiesSafely();
+        }
         if (listener != null) {
             listener.onCompleted(Collections.unmodifiableList(new ArrayList<>(activeHits)), timedOut);
         }

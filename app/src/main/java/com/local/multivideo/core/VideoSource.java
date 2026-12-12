@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.core;
 
 import android.net.Uri;
 import android.os.Bundle;
@@ -18,23 +18,23 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
-final class VideoSource {
-    enum SourceType {
+public final class VideoSource {
+    public enum SourceType {
         LOCAL_FILE,
         WEB_SNIFFED
     }
 
-    final String id;
-    final SourceType sourceType;
-    final Uri uri;
-    final String title;
-    final String mimeType;
-    final Map<String, String> headers;
-    final String pageUrl;
-    final String posterUrl;
-    final long detectedAt;
+    public final String id;
+    public final SourceType sourceType;
+    public final Uri uri;
+    public final String title;
+    public final String mimeType;
+    public final Map<String, String> headers;
+    public final String pageUrl;
+    public final String posterUrl;
+    public final long detectedAt;
 
-    VideoSource(String id, SourceType sourceType, Uri uri, String title, String mimeType,
+    public VideoSource(String id, SourceType sourceType, Uri uri, String title, String mimeType,
                 Map<String, String> headers, String pageUrl, String posterUrl, long detectedAt) {
         this.id = (id == null || id.isBlank()) ? UUID.randomUUID().toString() : id;
         this.sourceType = sourceType == null ? SourceType.LOCAL_FILE : sourceType;
@@ -58,24 +58,59 @@ final class VideoSource {
         this.detectedAt = detectedAt > 0 ? detectedAt : System.currentTimeMillis();
     }
 
-    static VideoSource local(Uri uri, String title) {
+    public static VideoSource local(Uri uri, String title) {
         return new VideoSource(null, SourceType.LOCAL_FILE, uri, title, null,
                 Collections.emptyMap(), null, null, System.currentTimeMillis());
     }
 
-    static VideoSource web(String mediaUrl, String title, String mimeType,
+    public static VideoSource web(String mediaUrl, String title, String mimeType,
                            Map<String, String> headers, String pageUrl, String posterUrl) {
         return new VideoSource(null, SourceType.WEB_SNIFFED, Uri.parse(mediaUrl), title, mimeType,
                 headers, pageUrl, posterUrl, System.currentTimeMillis());
     }
 
-    boolean isNetwork() {
+    public boolean isNetwork() {
         String scheme = uri.getScheme();
         return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
     }
 
+    public boolean canRefreshFromPage() {
+        if (!isNetwork() || pageUrl == null || pageUrl.isBlank()) {
+            return false;
+        }
+        String trimmedPage = pageUrl.trim();
+        if (trimmedPage.equalsIgnoreCase(uri.toString())) {
+            return false;
+        }
+        Uri parsed = Uri.parse(trimmedPage);
+        String scheme = parsed.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    public VideoSource withRefreshedStream(VideoSource fresh) {
+        if (fresh == null || fresh.uri == null) {
+            return this;
+        }
+        String mergedTitle = (this.title != null && !this.title.isBlank()) ? this.title : fresh.title;
+        String mergedMime = (fresh.mimeType != null && !fresh.mimeType.isBlank()) ? fresh.mimeType : this.mimeType;
+        String mergedPage = (this.pageUrl != null && !this.pageUrl.isBlank()) ? this.pageUrl : fresh.pageUrl;
+        String mergedPoster = (this.posterUrl != null && !this.posterUrl.isBlank()) ? this.posterUrl : fresh.posterUrl;
+        Map<String, String> mergedHeaders = (fresh.headers != null && !fresh.headers.isEmpty())
+                ? fresh.headers : this.headers;
+        return new VideoSource(
+                this.id,
+                SourceType.WEB_SNIFFED,
+                fresh.uri,
+                mergedTitle,
+                mergedMime,
+                mergedHeaders,
+                mergedPage,
+                mergedPoster,
+                System.currentTimeMillis());
+    }
+
     @OptIn(markerClass = UnstableApi.class)
-    String formatBadge() {
+    public String formatBadge() {
         if (sourceType == SourceType.LOCAL_FILE) {
             return "本地";
         }
@@ -110,7 +145,7 @@ final class VideoSource {
         return "网络";
     }
 
-    String hostSummary() {
+    public String hostSummary() {
         if (!isNetwork()) {
             return "";
         }
@@ -121,7 +156,7 @@ final class VideoSource {
         return host;
     }
 
-    MediaItem toMediaItem() {
+    public MediaItem toMediaItem() {
         MediaItem.Builder builder = new MediaItem.Builder()
                 .setMediaId(id)
                 .setUri(uri);
@@ -131,7 +166,7 @@ final class VideoSource {
         return builder.build();
     }
 
-    Bundle toBundle() {
+    public Bundle toBundle() {
         Bundle b = new Bundle();
         b.putString("id", id);
         b.putString("sourceType", sourceType.name());
@@ -157,7 +192,7 @@ final class VideoSource {
         return b;
     }
 
-    static VideoSource fromBundle(Bundle b, String fallbackTitle) {
+    public static VideoSource fromBundle(Bundle b, String fallbackTitle) {
         if (b == null) {
             return null;
         }
@@ -185,7 +220,7 @@ final class VideoSource {
         return new VideoSource(id, type, uri, title, mimeType, headers, pageUrl, posterUrl, detectedAt);
     }
 
-    JSONObject toJson() throws JSONException {
+    public JSONObject toJson() throws JSONException {
         JSONObject obj = new JSONObject();
         obj.put("id", id);
         obj.put("sourceType", sourceType.name());
@@ -211,7 +246,7 @@ final class VideoSource {
         return obj;
     }
 
-    static VideoSource fromJson(JSONObject obj) {
+    public static VideoSource fromJson(JSONObject obj) {
         if (obj == null) {
             return null;
         }

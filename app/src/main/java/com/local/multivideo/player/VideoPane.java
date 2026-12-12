@@ -1,6 +1,6 @@
-package com.local.multivideo;
+package com.local.multivideo.player;
 
-import static com.local.multivideo.PlayerTheme.*;
+import static com.local.multivideo.core.PlayerTheme.*;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
@@ -38,6 +38,10 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 
+import com.local.multivideo.R;
+import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.sniffer.VideoSniffer;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -58,6 +62,8 @@ final class VideoPane {
         void onCornerResizeEnd(VideoPane pane);
         void onToggleMaximize(VideoPane pane);
         void onPaneSelected(VideoPane pane);
+        void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry);
+        void onOpenSourcePage(String pageUrl);
         boolean isSidebarOpen();
     }
 
@@ -120,13 +126,19 @@ final class VideoPane {
     private final ImageButton swapButton;
     private final ImageButton audioButton;
     private final ImageButton closeButton;
+    private final LinearLayout messageBox;
     private final TextView message;
+    private final TextView openPageButton;
     private final Runnable hideOverlay = () -> setOverlayVisible(false);
 
     private ExoPlayer player;
     private Symbol playbackIcon;
     private long position;
     private boolean playWhenStarted = false;
+    private boolean autoRefreshAttempted;
+    private boolean refreshingLink;
+    private boolean refreshFailed;
+    private boolean resumeAfterRefresh;
     private boolean audible = true;
     private int volumePercent = MAX_VOLUME;
     private float focusVolume;
@@ -173,14 +185,34 @@ final class VideoPane {
         attachCanvasGestures(gestureLayer);
         view.addView(gestureLayer, new FrameLayout.LayoutParams(MATCH, MATCH));
 
+        messageBox = column(context);
+        messageBox.setGravity(Gravity.CENTER);
+        messageBox.setVisibility(View.GONE);
+
         message = text(context, 12, ON_VIDEO);
         message.setGravity(Gravity.CENTER);
         message.setPadding(dp(context, 10), dp(context, 5), dp(context, 10), dp(context, 5));
         message.setBackground(shape(context, 0xd812161d, 10, 0x44ffffff));
-        message.setVisibility(View.GONE);
+        messageBox.addView(message, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        openPageButton = text(context, 12, ON_ACCENT);
+        openPageButton.setText(R.string.open_source_page);
+        openPageButton.setGravity(Gravity.CENTER);
+        openPageButton.setPadding(dp(context, 12), dp(context, 5), dp(context, 12), dp(context, 5));
+        openPageButton.setBackground(shape(context, ACCENT, 14, 0));
+        openPageButton.setVisibility(View.GONE);
+        openPageButton.setOnClickListener(clicked -> {
+            if (source != null && source.pageUrl != null && !source.pageUrl.isBlank()) {
+                stageCallbacks.onOpenSourcePage(source.pageUrl);
+            }
+        });
+        LinearLayout.LayoutParams openPageLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        openPageLp.topMargin = dp(context, 6);
+        messageBox.addView(openPageButton, openPageLp);
+
         FrameLayout.LayoutParams messageLayout = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER);
         messageLayout.setMargins(dp(context, 6), 0, dp(context, 6), 0);
-        view.addView(message, messageLayout);
+        view.addView(messageBox, messageLayout);
 
         header = row(context);
         header.setBackground(gradientScrim(true));
@@ -318,6 +350,10 @@ final class VideoPane {
         this.position = 0;
         this.playWhenStarted = false;
         this.aspectResolved = false;
+        this.autoRefreshAttempted = false;
+        this.refreshingLink = false;
+        this.refreshFailed = false;
+        this.resumeAfterRefresh = false;
 
         titleView.setText(newSource.title);
         closeButton.setContentDescription(context.getString(R.string.remove_video, newSource.title));
@@ -769,9 +805,10 @@ final class VideoPane {
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(15_000)
                 .setReadTimeoutMs(20_000);
-        if (!source.headers.isEmpty()) {
+        Map<String, String> liveHeaders = VideoSniffer.resolveLiveHeaders(source);
+        if (!liveHeaders.isEmpty()) {
             Map<String, String> props = new LinkedHashMap<>();
-            for (Map.Entry<String, String> entry : source.headers.entrySet()) {
+            for (Map.Entry<String, String> entry : liveHeaders.entrySet()) {
                 if ("User-Agent".equalsIgnoreCase(entry.getKey())) {
                     httpFactory.setUserAgent(entry.getValue());
                 } else {
@@ -800,6 +837,22 @@ final class VideoPane {
             @Override
             public void onVideoSizeChanged(VideoSize videoSize) {
                 updateVideoAspectRatio(videoSize);
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_READY) {
+                    autoRefreshAttempted = false;
+                    refreshFailed = false;
+                }
+            }
+
+            @Override
+            public void onPlayerError(PlaybackException error) {
+                if (!autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
+                    autoRefreshAttempted = true;
+                    beginSourceRefresh(false);
+                }
             }
         });
         surface.setPlayer(player);
@@ -840,6 +893,8 @@ final class VideoPane {
         }
         setOverlayVisible(false);
         setInteracting(false);
+        refreshingLink = false;
+        autoRefreshAttempted = false;
         if (player == null) {
             return;
         }
@@ -853,12 +908,81 @@ final class VideoPane {
         previous.release();
     }
 
+    void applyRefreshedSource(VideoSource refreshed) {
+        if (refreshed == null || refreshed.uri == null) {
+            onSourceRefreshFailed();
+            return;
+        }
+        refreshingLink = false;
+        refreshFailed = false;
+        this.source = refreshed;
+        this.playWhenStarted = resumeAfterRefresh;
+        titleView.setText(refreshed.title);
+        if (player != null) {
+            surface.setPlayer(null);
+            ExoPlayer previous = player;
+            player = null;
+            previous.release();
+            start();
+        } else {
+            updateControls();
+        }
+        playbackChanged.run();
+    }
+
+    void onSourceRefreshFailed() {
+        refreshingLink = false;
+        refreshFailed = true;
+        updateControls();
+        playbackChanged.run();
+    }
+
+    private void beginSourceRefresh(boolean manualRetry) {
+        refreshingLink = true;
+        refreshFailed = false;
+        if (player != null) {
+            long currentPos = player.getCurrentPosition();
+            if (currentPos > 0) {
+                position = currentPos;
+            }
+            resumeAfterRefresh = manualRetry || playWhenStarted || player.getPlayWhenReady();
+        } else {
+            resumeAfterRefresh = manualRetry || playWhenStarted;
+        }
+        updateControls();
+        stageCallbacks.onRequestSourceRefresh(this, source, manualRetry);
+    }
+
+    private boolean isRefreshableError(PlaybackException error) {
+        if (error == null || source == null || !source.canRefreshFromPage()) {
+            return false;
+        }
+        return switch (error.errorCode) {
+            case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                 PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+                 PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+                 PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> true;
+            default -> false;
+        };
+    }
+
     void setPlaying(boolean play) {
         playWhenStarted = play;
+        if (refreshingLink) {
+            resumeAfterRefresh = play;
+            return;
+        }
         if (player == null) {
             return;
         }
         if (play && player.getPlayerError() != null) {
+            if (isRefreshableError(player.getPlayerError())) {
+                beginSourceRefresh(true);
+                return;
+            }
             player.prepare();
         }
         if (play && player.getPlaybackState() == Player.STATE_ENDED) {
@@ -1052,33 +1176,47 @@ final class VideoPane {
 
     private void updateMessage() {
         int label = 0;
-        if (player != null) {
+        boolean showOpenPage = false;
+        if (refreshingLink) {
+            label = R.string.refreshing_expired_link;
+        } else if (player != null) {
             PlaybackException error = player.getPlayerError();
             if (error != null) {
-                label = switch (error.errorCode) {
-                    case PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
-                         PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
-                         PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> R.string.cannot_read;
-                    case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                         PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.cannot_network;
-                    case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
-                         PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> R.string.cannot_http_denied;
-                    case PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-                         PlaybackException.ERROR_CODE_DECODING_FAILED,
-                         PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-                         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> R.string.cannot_decode;
-                    default -> R.string.playback_failed;
-                };
+                boolean canOpenPage = source != null && source.canRefreshFromPage() && isRefreshableError(error);
+                showOpenPage = canOpenPage;
+                if (refreshFailed && canOpenPage) {
+                    label = R.string.link_refresh_failed;
+                } else {
+                    label = switch (error.errorCode) {
+                        case PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
+                             PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+                             PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> R.string.cannot_read;
+                        case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.cannot_network;
+                        case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                             PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> R.string.cannot_http_denied;
+                        case PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                             PlaybackException.ERROR_CODE_DECODING_FAILED,
+                             PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+                             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> R.string.cannot_decode;
+                        default -> R.string.playback_failed;
+                    };
+                }
             } else if (player.getPlaybackState() == Player.STATE_BUFFERING) {
                 label = R.string.buffering;
             }
         }
-        setMessage(label == 0 ? null : context.getString(label));
+        setMessage(label == 0 ? null : context.getString(label), showOpenPage);
     }
 
     private void setMessage(String text) {
+        setMessage(text, false);
+    }
+
+    private void setMessage(String text, boolean showOpenPage) {
         message.setText(text);
-        message.setVisibility(text == null ? View.GONE : View.VISIBLE);
+        openPageButton.setVisibility(text != null && showOpenPage ? View.VISIBLE : View.GONE);
+        messageBox.setVisibility(text == null ? View.GONE : View.VISIBLE);
     }
 
     private void seekToProgress() {

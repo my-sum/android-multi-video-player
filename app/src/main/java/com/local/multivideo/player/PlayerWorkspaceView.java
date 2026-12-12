@@ -1,0 +1,1759 @@
+package com.local.multivideo.player;
+
+import static com.local.multivideo.core.PlayerTheme.*;
+import static com.local.multivideo.player.StageSnapHelper.clamp;
+
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.graphics.Typeface;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.OptIn;
+import androidx.media3.common.util.UnstableApi;
+
+import com.local.multivideo.R;
+import com.local.multivideo.archive.CategoryArchiveStore;
+import com.local.multivideo.archive.VideoCategory;
+import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.discovery.BackgroundDiscoveryService;
+import com.local.multivideo.discovery.DiscoveredVideo;
+import com.local.multivideo.discovery.DiscoveryConfigStore;
+import com.local.multivideo.discovery.DiscoveryEngine;
+import com.local.multivideo.discovery.DiscoveryStore;
+import com.local.multivideo.discovery.InterestProfileStore;
+import com.local.multivideo.sniffer.BackgroundSniffService;
+import com.local.multivideo.sniffer.VideoLinkRefresher;
+import com.local.multivideo.sniffer.VideoSniffer;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Self-contained 4-way freeform multi-video player workspace:
+ * - Freeform stage with drag, pinch-zoom, corner resize, edge snapping, and auto-tiling
+ * - Shared audio focus coordination across up to 4 concurrent ExoPlayer panes
+ * - Floating toolbar, draggable reveal pill, add/display popups, and manual playlist sidebar
+ */
+@OptIn(markerClass = UnstableApi.class)
+public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.StageCallbacks {
+    public interface Callbacks {
+        void onOpenBrowserRequested();
+        void onOpenUrlInBrowser(String url);
+        void onOpenLocalPickerRequested();
+        void onOpenDiscoverySettingsRequested();
+        void onPlayerChromeChanged();
+        boolean isShowBottomBar();
+        void onSetBottomBarVisible(boolean visible);
+    }
+
+    private static final int CAPACITY = 4;
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final String DISPLAY_PREFS = "display";
+    private static final String SHOW_TOOLBAR = "show_toolbar";
+    private static final String SHOW_CONTROLS = "show_controls";
+    private static final String SHOW_TITLES = "show_titles";
+    private static final String SNAP_TO_EDGES = "snap_to_edges";
+    private static final String ALWAYS_SHOW_RESIZE = "always_show_resize";
+
+    private final Context context;
+    private final Callbacks callbacks;
+    private final List<VideoPane> panes = new ArrayList<>(CAPACITY);
+    private final int[] stageScreenLocation = new int[2];
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable updateProgress = new Runnable() {
+        @Override
+        public void run() {
+            for (VideoPane pane : panes) {
+                pane.updateProgress();
+            }
+            handler.postDelayed(this, 250);
+        }
+    };
+
+    private final SharedPreferences displayPreferences;
+    private final PlaylistStore playlistStore;
+    private final DiscoveryStore discoveryStore;
+    private final DiscoveryConfigStore discoveryConfigStore;
+    private final InterestProfileStore interestProfileStore;
+    private final CategoryArchiveStore categoryArchiveStore;
+    private final VideoLinkRefresher linkRefresher;
+    private final PlaylistStore.Listener playlistListener = () -> handler.post(this::onPlaylistUpdated);
+    private final DiscoveryStore.Listener discoveryListener = () -> handler.post(this::onDiscoveryUpdated);
+    private final DiscoveryConfigStore.Listener discoveryConfigListener = () -> handler.post(this::refreshSidebar);
+    private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
+            snapshot -> handler.post(this::refreshSidebar);
+    private final AudioManager audioManager;
+    private final AudioFocusRequest audioFocusRequest;
+
+    private final FrameLayout stage;
+    private final StageSnapHelper.SnapGuideView snapGuide;
+    private final LinearLayout empty;
+    private Button emptyPlaylistButton;
+    private final LinearLayout floatingToolbar;
+    private Button add;
+    private ImageButton playlistButton;
+    private ImageButton displayButton;
+    private final ImageButton revealPill;
+    private final PlaylistSidebarView sidebar;
+
+    private VideoPane selectedPane;
+    private PopupWindow displayMenu;
+    private PopupWindow addMenu;
+
+    private boolean showToolbar;
+    private boolean showControls;
+    private boolean showTitles;
+    private boolean snapToEdges;
+    private boolean alwaysShowResize;
+    private boolean audioFocusRequested;
+    private float focusVolume;
+    private boolean focusSuspended;
+    private boolean hostStarted;
+    private boolean active;
+    private boolean landscape;
+    private boolean compact;
+
+    private int safeLeft;
+    private int safeTop;
+    private int safeRight;
+    private int safeBottom;
+    private final int toolbarHeight;
+    private final int revealPillSize;
+    private boolean revealPillDragged;
+    private int stageWidth;
+    private int stageHeight;
+    private float dragRawX;
+    private float dragRawY;
+    private float pinchRawX;
+    private float pinchRawY;
+    private float pinchRawW;
+
+    @SuppressLint("ClickableViewAccessibility")
+    public PlayerWorkspaceView(Context context, Callbacks callbacks, boolean landscape, boolean compact) {
+        super(context);
+        this.context = context;
+        this.callbacks = callbacks;
+        this.landscape = landscape;
+        this.compact = compact;
+
+        displayPreferences = context.getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE);
+        showToolbar = displayPreferences.getBoolean(SHOW_TOOLBAR, true);
+        showControls = displayPreferences.getBoolean(SHOW_CONTROLS, true);
+        showTitles = displayPreferences.getBoolean(SHOW_TITLES, true);
+        snapToEdges = displayPreferences.getBoolean(SNAP_TO_EDGES, true);
+        alwaysShowResize = displayPreferences.getBoolean(ALWAYS_SHOW_RESIZE, false);
+
+        audioManager = context.getSystemService(AudioManager.class);
+        audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(VideoPane.MEDIA_AUDIO.getPlatformAudioAttributes())
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener(this::onAudioFocusChanged, handler)
+                .build();
+
+        playlistStore = PlaylistStore.get(context);
+        playlistStore.addListener(playlistListener);
+        discoveryStore = DiscoveryStore.get(context);
+        discoveryStore.addListener(discoveryListener);
+        discoveryConfigStore = DiscoveryConfigStore.get(context);
+        discoveryConfigStore.addListener(discoveryConfigListener);
+        interestProfileStore = InterestProfileStore.get(context);
+        categoryArchiveStore = CategoryArchiveStore.get(context);
+        linkRefresher = new VideoLinkRefresher(context);
+        BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
+
+        int gap = dp(context, compact ? 8 : 12);
+        int actionHeight = dp(context, compact ? 40 : 46);
+        toolbarHeight = dp(context, compact ? 40 : 44);
+        revealPillSize = dp(context, 38);
+
+        setBackgroundColor(BACKGROUND);
+
+        stage = new FrameLayout(context);
+        stage.setBackgroundColor(VIDEO);
+        stage.setClipChildren(true);
+        stage.setOnClickListener(view -> onStageClick());
+        stage.addOnLayoutChangeListener((view, left, top, right, bottom,
+                                         oldLeft, oldTop, oldRight, oldBottom) -> {
+            int newW = right - left;
+            int newH = bottom - top;
+            if (newW <= 0 || newH <= 0) {
+                return;
+            }
+            boolean sizeChanged = newW != stageWidth || newH != stageHeight;
+            if (sizeChanged || hasUnplacedPanes()) {
+                if (sizeChanged && stageWidth > 0 && stageHeight > 0) {
+                    for (VideoPane pane : panes) {
+                        pane.captureRatios(stageWidth, stageHeight);
+                    }
+                }
+                stageWidth = newW;
+                stageHeight = newH;
+                updateSidebarWidth();
+                if (!revealPillDragged) {
+                    positionRevealPillDefault();
+                } else {
+                    clampRevealPill();
+                }
+                stage.post(this::syncStageLayout);
+            }
+        });
+        addView(stage, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        snapGuide = new StageSnapHelper.SnapGuideView(context);
+        addView(snapGuide, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        empty = createEmptyState(actionHeight, gap);
+        addView(empty, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        floatingToolbar = buildFloatingToolbar();
+        FrameLayout.LayoutParams toolbarLayout = new FrameLayout.LayoutParams(
+                WRAP, toolbarHeight, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        addView(floatingToolbar, toolbarLayout);
+
+        revealPill = buildRevealPill();
+        addView(revealPill, new FrameLayout.LayoutParams(revealPillSize, revealPillSize));
+
+        sidebar = buildSidebar();
+        int initialSidebarWidth = computeSidebarWidth(getResources().getDisplayMetrics().widthPixels);
+        addView(sidebar, new FrameLayout.LayoutParams(initialSidebarWidth, MATCH, Gravity.END));
+
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    // ---- Public API for MainActivity ----
+
+    public void restoreState(Bundle state) {
+        if (state == null) {
+            return;
+        }
+        List<Bundle> saved = state.getParcelableArrayList("panes", Bundle.class);
+        if (saved == null) {
+            return;
+        }
+        int legacyAudio = state.getInt("audio", -1);
+        for (int index = 0; index < saved.size() && panes.size() < CAPACITY; index++) {
+            Bundle item = saved.get(index);
+            VideoSource source = VideoSource.fromBundle(item, context.getString(R.string.unknown_video));
+            if (source != null) {
+                VideoPane pane = createPane(source);
+                pane.restore(item, index == legacyAudio);
+                panes.add(pane);
+                stage.addView(pane.view);
+            }
+        }
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    public void saveState(Bundle outState) {
+        ArrayList<Bundle> saved = new ArrayList<>(panes.size());
+        for (VideoPane pane : panes) {
+            saved.add(pane.save(stageWidth, stageHeight));
+        }
+        outState.putParcelableArrayList("panes", saved);
+    }
+
+    public void onConfigurationUpdated(boolean landscape, boolean compact) {
+        this.landscape = landscape;
+        this.compact = compact;
+    }
+
+    public void updateSafeInsets(int left, int top, int right, int bottom) {
+        safeLeft = left;
+        safeTop = top;
+        safeRight = right;
+        safeBottom = bottom;
+
+        int padH = dp(context, 18);
+        int padV = dp(context, 16);
+        empty.setPadding(safeLeft + padH, safeTop + padV, safeRight + padH, safeBottom + padV);
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) floatingToolbar.getLayoutParams();
+        int topMargin = safeTop + dp(context, 8);
+        if (lp.topMargin != topMargin) {
+            lp.topMargin = topMargin;
+            floatingToolbar.setLayoutParams(lp);
+        }
+        if (!revealPillDragged && stageWidth > 0 && stageHeight > 0) {
+            positionRevealPillDefault();
+        }
+        sidebar.updateSafeInsets(safeTop, safeRight, safeBottom);
+    }
+
+    public void onHostStart(boolean isActiveWorkspace) {
+        hostStarted = true;
+        active = isActiveWorkspace;
+        if (active) {
+            for (VideoPane pane : panes) {
+                pane.start();
+            }
+            handler.removeCallbacks(updateProgress);
+            handler.post(updateProgress);
+        }
+    }
+
+    public void onHostResume(boolean isActiveWorkspace) {
+        active = isActiveWorkspace;
+        if (active) {
+            consumePendingBrowserVideos();
+            updateAudioFocus();
+        }
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    public void onHostStop() {
+        hostStarted = false;
+        handler.removeCallbacks(updateProgress);
+        if (displayMenu != null) {
+            displayMenu.dismiss();
+        }
+        if (addMenu != null) {
+            addMenu.dismiss();
+        }
+        for (VideoPane pane : panes) {
+            pane.stop();
+        }
+        linkRefresher.cancelAll();
+        abandonAudioFocus();
+    }
+
+    public void onHostDestroy() {
+        linkRefresher.destroy();
+        playlistStore.removeListener(playlistListener);
+        discoveryStore.removeListener(discoveryListener);
+        discoveryConfigStore.removeListener(discoveryConfigListener);
+        BackgroundDiscoveryService.removeStatusListener(discoveryStatusListener);
+    }
+
+    public void onWorkspaceEntered() {
+        active = true;
+        if (hostStarted) {
+            for (VideoPane pane : panes) {
+                pane.start();
+            }
+            handler.removeCallbacks(updateProgress);
+            handler.post(updateProgress);
+        }
+        consumePendingBrowserVideos();
+        updateAudioFocus();
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    public void onWorkspaceExited() {
+        active = false;
+        closeSidebar();
+        handler.removeCallbacks(updateProgress);
+        for (VideoPane pane : panes) {
+            pane.setPlaying(false);
+        }
+        abandonAudioFocus();
+    }
+
+    public boolean handleBackPressed() {
+        if (sidebar != null && sidebar.isOpen()) {
+            closeSidebar();
+            return true;
+        }
+        return false;
+    }
+
+    public boolean hasVideos() {
+        return !panes.isEmpty();
+    }
+
+    public boolean isShowToolbar() {
+        return showToolbar;
+    }
+
+    public boolean isShowControls() {
+        return showControls;
+    }
+
+    public boolean isShowTitles() {
+        return showTitles;
+    }
+
+    public boolean isSnapToEdges() {
+        return snapToEdges;
+    }
+
+    public boolean isAlwaysShowResize() {
+        return alwaysShowResize;
+    }
+
+    public boolean keepsScreenAwake() {
+        return panes.stream().anyMatch(VideoPane::keepsScreenAwake);
+    }
+
+    public void applyDisplaySettings(boolean controls, boolean titles, boolean snap, boolean alwaysResize) {
+        boolean paneChanged = showControls != controls || showTitles != titles || alwaysShowResize != alwaysResize;
+        showControls = controls;
+        showTitles = titles;
+        snapToEdges = snap;
+        alwaysShowResize = alwaysResize;
+        displayPreferences.edit()
+                .putBoolean(SHOW_CONTROLS, controls)
+                .putBoolean(SHOW_TITLES, titles)
+                .putBoolean(SNAP_TO_EDGES, snap)
+                .putBoolean(ALWAYS_SHOW_RESIZE, alwaysResize)
+                .apply();
+        if (paneChanged) {
+            for (VideoPane pane : panes) {
+                pane.setDisplaySettings(controls, titles, alwaysResize);
+            }
+        }
+    }
+
+    public void addLocalVideos(LinkedHashSet<Uri> selection) {
+        if (selection == null || selection.isEmpty()) {
+            return;
+        }
+        List<VideoSource> picked = new ArrayList<>(selection.size());
+        for (Uri uri : selection) {
+            try {
+                context.getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+                // Temporary permission is still valid for the current session.
+            }
+            VideoSource existing = playlistStore.findByUri(uri);
+            picked.add(existing != null ? existing : VideoSource.local(uri, displayName(uri)));
+        }
+        List<VideoSource> newlyAddedToPlaylist = playlistStore.addAll(picked, false);
+        int addedOnStage = attachSourcesToStage(picked);
+        refreshSidebar();
+
+        if (addedOnStage > 0 && addedOnStage < picked.size() && panes.size() == CAPACITY) {
+            toast(R.string.some_skipped, CAPACITY);
+        } else if (addedOnStage > 0) {
+            toast(R.string.added_to_playlist, playlistStore.size());
+        } else if (!newlyAddedToPlaylist.isEmpty()) {
+            toast(R.string.added_to_playlist_only, playlistStore.size());
+        } else {
+            toast(R.string.duplicates_skipped);
+        }
+    }
+
+    // ---- Floating toolbar, reveal pill & popups ----
+
+    private LinearLayout buildFloatingToolbar() {
+        LinearLayout bar = row(context);
+        bar.setBackground(shape(context, PANEL_TRANSLUCENT, 22, BORDER));
+        bar.setElevation(dp(context, 8));
+        bar.setPadding(dp(context, 6), dp(context, 4), dp(context, 6), dp(context, 4));
+
+        int btnSize = dp(context, compact ? 32 : 36);
+        int pillBtnHeight = dp(context, compact ? 30 : 34);
+
+        add = button(context, R.string.add_videos, true);
+        add.setPadding(dp(context, 12), 0, dp(context, 12), 0);
+        add.setOnClickListener(this::showAddMenu);
+        bar.addView(add, new LinearLayout.LayoutParams(WRAP, pillBtnHeight));
+
+        View sep = divider(context);
+        LinearLayout.LayoutParams sepLayout = new LinearLayout.LayoutParams(dp(context, 1), dp(context, 20));
+        sepLayout.setMarginStart(dp(context, 6));
+        sepLayout.setMarginEnd(dp(context, 4));
+        bar.addView(sep, sepLayout);
+
+        ImageButton playAll = iconButton(context, Symbol.PLAY, FOREGROUND);
+        playAll.setContentDescription(context.getString(R.string.play_all));
+        playAll.setTooltipText(context.getString(R.string.play_all));
+        playAll.setOnClickListener(view -> setAllPlaying(true));
+        bar.addView(playAll, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        ImageButton pauseAll = iconButton(context, Symbol.PAUSE, FOREGROUND);
+        pauseAll.setContentDescription(context.getString(R.string.pause_all));
+        pauseAll.setTooltipText(context.getString(R.string.pause_all));
+        pauseAll.setOnClickListener(view -> setAllPlaying(false));
+        bar.addView(pauseAll, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        playlistButton = iconButton(context, Symbol.PLAYLIST, FOREGROUND);
+        playlistButton.setContentDescription(context.getString(R.string.playlist));
+        playlistButton.setTooltipText(context.getString(R.string.playlist));
+        playlistButton.setOnClickListener(view -> {
+            if (sidebar.isOpen()) {
+                closeSidebar();
+            } else {
+                openSidebar(selectedPane);
+            }
+        });
+        bar.addView(playlistButton, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        displayButton = iconButton(context, Symbol.SETTINGS, FOREGROUND);
+        displayButton.setContentDescription(context.getString(R.string.display_settings));
+        displayButton.setTooltipText(context.getString(R.string.display_settings));
+        displayButton.setOnClickListener(this::showDisplayMenu);
+        bar.addView(displayButton, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        ImageButton hideBar = iconButton(context, Symbol.HIDE_BAR, SECONDARY);
+        hideBar.setContentDescription(context.getString(R.string.hide_toolbar));
+        hideBar.setTooltipText(context.getString(R.string.hide_toolbar));
+        hideBar.setOnClickListener(view -> setToolbarVisible(false));
+        bar.addView(hideBar, new LinearLayout.LayoutParams(btnSize, btnSize));
+
+        return bar;
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private ImageButton buildRevealPill() {
+        ImageButton pill = iconButton(context, Symbol.SHOW_BAR, FOREGROUND);
+        pill.setBackground(shape(context, 0xe8ffffff, 19, BORDER));
+        pill.setElevation(dp(context, 6));
+        pill.setAlpha(0.82f);
+        pill.setContentDescription(context.getString(R.string.reveal_toolbar));
+        pill.setTooltipText(context.getString(R.string.reveal_toolbar));
+
+        int touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
+        final float[] dragState = new float[4];
+        final boolean[] dragging = new boolean[1];
+        pill.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    dragState[0] = event.getRawX();
+                    dragState[1] = event.getRawY();
+                    dragState[2] = v.getTranslationX();
+                    dragState[3] = v.getTranslationY();
+                    dragging[0] = false;
+                    v.setAlpha(1f);
+                    return true;
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    float dx = event.getRawX() - dragState[0];
+                    float dy = event.getRawY() - dragState[1];
+                    if (!dragging[0] && Math.hypot(dx, dy) > touchSlop) {
+                        dragging[0] = true;
+                    }
+                    if (dragging[0]) {
+                        float maxX = Math.max(0f, stageWidth - revealPillSize);
+                        float maxY = Math.max(0f, stageHeight - revealPillSize);
+                        v.setTranslationX(clamp(dragState[2] + dx, 0f, maxX));
+                        v.setTranslationY(clamp(dragState[3] + dy, 0f, maxY));
+                        revealPillDragged = true;
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP -> {
+                    v.setAlpha(0.65f);
+                    if (!dragging[0]) {
+                        setToolbarVisible(true);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL -> {
+                    v.setAlpha(0.65f);
+                    return true;
+                }
+            }
+            return false;
+        });
+        return pill;
+    }
+
+    private void positionRevealPillDefault() {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        int margin = dp(context, 12);
+        float x = Math.max(0f, stageWidth - revealPillSize - Math.max(margin, safeRight + dp(context, 6)));
+        float y = Math.max(margin, safeTop + dp(context, 8));
+        revealPill.setTranslationX(x);
+        revealPill.setTranslationY(Math.min(y, Math.max(0f, stageHeight - revealPillSize)));
+    }
+
+    private void clampRevealPill() {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        float maxX = Math.max(0f, stageWidth - revealPillSize);
+        float maxY = Math.max(0f, stageHeight - revealPillSize);
+        revealPill.setTranslationX(clamp(revealPill.getTranslationX(), 0f, maxX));
+        revealPill.setTranslationY(clamp(revealPill.getTranslationY(), 0f, maxY));
+    }
+
+    private void onStageClick() {
+        if (sidebar != null && sidebar.isOpen()) {
+            closeSidebar();
+        } else if (!panes.isEmpty()) {
+            setToolbarVisible(!showToolbar);
+        }
+    }
+
+    private void setToolbarVisible(boolean visible) {
+        if (showToolbar == visible) {
+            return;
+        }
+        showToolbar = visible;
+        displayPreferences.edit().putBoolean(SHOW_TOOLBAR, visible).apply();
+        updateStageChrome();
+    }
+
+    private void showDisplayMenu(View anchor) {
+        LinearLayout panel = column(context);
+        panel.setPadding(dp(context, 14), dp(context, 10), dp(context, 14), dp(context, 12));
+
+        TextView displayHeader = text(context, 11, SECONDARY);
+        displayHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        displayHeader.setText(R.string.section_display);
+        LinearLayout.LayoutParams sectionLayout = new LinearLayout.LayoutParams(MATCH, WRAP);
+        sectionLayout.bottomMargin = dp(context, 4);
+        panel.addView(displayHeader, sectionLayout);
+
+        int switchHeight = dp(context, 42);
+        Switch toolbarSwitch = styledSwitch(context, R.string.show_toolbar, showToolbar);
+        panel.addView(toolbarSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch controlsSwitch = styledSwitch(context, R.string.show_controls, showControls);
+        panel.addView(controlsSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch titlesSwitch = styledSwitch(context, R.string.show_titles, showTitles);
+        panel.addView(titlesSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch snapSwitch = styledSwitch(context, R.string.snap_to_edges, snapToEdges);
+        panel.addView(snapSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch resizeSwitch = styledSwitch(context, R.string.always_show_resize, alwaysShowResize);
+        panel.addView(resizeSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        Switch bottomBarSwitch = styledSwitch(context, R.string.show_bottom_bar, callbacks.isShowBottomBar());
+        panel.addView(bottomBarSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
+
+        toolbarSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (!checked && displayMenu != null) {
+                displayMenu.dismiss();
+            }
+            setToolbarVisible(checked);
+        });
+        controlsSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(checked, showTitles, snapToEdges, alwaysShowResize));
+        titlesSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, checked, snapToEdges, alwaysShowResize));
+        snapSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, showTitles, checked, alwaysShowResize));
+        resizeSwitch.setOnCheckedChangeListener((button, checked) ->
+                applyDisplaySettings(showControls, showTitles, snapToEdges, checked));
+        bottomBarSwitch.setOnCheckedChangeListener((button, checked) -> callbacks.onSetBottomBarVisible(checked));
+
+        if (!panes.isEmpty()) {
+            View line = divider(context);
+            LinearLayout.LayoutParams divLayout = new LinearLayout.LayoutParams(MATCH, dp(context, 1));
+            divLayout.topMargin = dp(context, 6);
+            divLayout.bottomMargin = dp(context, 8);
+            panel.addView(line, divLayout);
+
+            TextView actionsHeader = text(context, 11, SECONDARY);
+            actionsHeader.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            actionsHeader.setText(R.string.section_actions);
+            LinearLayout.LayoutParams actHeaderLayout = new LinearLayout.LayoutParams(MATCH, WRAP);
+            actHeaderLayout.bottomMargin = dp(context, 6);
+            panel.addView(actionsHeader, actHeaderLayout);
+
+            boolean anyAudible = panes.stream().anyMatch(VideoPane::isAudible);
+            Button muteToggle = button(context, anyAudible ? R.string.mute_all : R.string.unmute_all, false);
+            muteToggle.setOnClickListener(view -> {
+                boolean muteAll = panes.stream().anyMatch(VideoPane::isAudible);
+                for (VideoPane pane : panes) {
+                    pane.setMutedByGlobal(muteAll);
+                }
+                if (displayMenu != null) {
+                    displayMenu.dismiss();
+                }
+            });
+            LinearLayout.LayoutParams muteLayout = new LinearLayout.LayoutParams(MATCH, dp(context, 36));
+            muteLayout.bottomMargin = dp(context, 6);
+            panel.addView(muteToggle, muteLayout);
+
+            Button reset = button(context, R.string.reset_layout, false);
+            reset.setOnClickListener(view -> {
+                if (displayMenu != null) {
+                    displayMenu.dismiss();
+                }
+                arrangeAllInSlots();
+            });
+            panel.addView(reset, new LinearLayout.LayoutParams(MATCH, dp(context, 36)));
+        }
+
+        displayMenu = panelPopup(panel, 236);
+        displayMenu.setOnDismissListener(() -> displayMenu = null);
+        displayMenu.showAsDropDown(anchor, 0, dp(context, 8), Gravity.END);
+    }
+
+    private LinearLayout createEmptyState(int actionHeight, int gap) {
+        LinearLayout outer = column(context);
+        outer.setGravity(Gravity.CENTER);
+
+        LinearLayout card = column(context);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(dp(context, 24), dp(context, 28), dp(context, 24), dp(context, 28));
+        card.setBackground(shape(context, PANEL, 22, BORDER));
+        int iconSize = dp(context, compact ? 52 : 76);
+        card.addView(logo(), new LinearLayout.LayoutParams(iconSize, iconSize));
+
+        TextView heading = text(context, compact ? 20 : 22, FOREGROUND);
+        heading.setText(R.string.empty_title);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams headingLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
+        headingLayout.topMargin = gap;
+        card.addView(heading, headingLayout);
+
+        TextView detail = text(context, 14, SECONDARY);
+        detail.setText(context.getString(R.string.empty_description, CAPACITY));
+        detail.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams detailLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
+        detailLayout.topMargin = dp(context, 6);
+        card.addView(detail, detailLayout);
+
+        LinearLayout actions = row(context);
+        actions.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams actionsLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
+        actionsLayout.topMargin = dp(context, 18);
+
+        Button choose = button(context, R.string.choose_videos, true);
+        choose.setOnClickListener(view -> callbacks.onOpenLocalPickerRequested());
+        choose.setMinimumWidth(dp(context, 132));
+        LinearLayout.LayoutParams chooseLayout = new LinearLayout.LayoutParams(WRAP, actionHeight);
+        chooseLayout.setMarginEnd(dp(context, 10));
+        actions.addView(choose, chooseLayout);
+
+        Button browseWeb = button(context, R.string.add_web_videos, false);
+        browseWeb.setOnClickListener(view -> callbacks.onOpenBrowserRequested());
+        browseWeb.setMinimumWidth(dp(context, 132));
+        actions.addView(browseWeb, new LinearLayout.LayoutParams(WRAP, actionHeight));
+        card.addView(actions, actionsLayout);
+
+        emptyPlaylistButton = button(context, R.string.playlist, false);
+        emptyPlaylistButton.setOnClickListener(view -> openSidebar(null));
+        LinearLayout.LayoutParams plLayout = new LinearLayout.LayoutParams(WRAP, dp(context, 38));
+        plLayout.topMargin = dp(context, 12);
+        card.addView(emptyPlaylistButton, plLayout);
+
+        LinearLayout.LayoutParams cardLayout = new LinearLayout.LayoutParams(
+                compact ? WRAP : MATCH, WRAP);
+        outer.addView(card, cardLayout);
+        return outer;
+    }
+
+    private ImageView logo() {
+        ImageView icon = new ImageView(context);
+        icon.setImageResource(R.drawable.ic_duoniao_logo);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        return icon;
+    }
+
+    private void updateStageChrome() {
+        boolean hasVideos = !panes.isEmpty();
+        empty.setVisibility(hasVideos ? View.GONE : View.VISIBLE);
+        stage.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
+        floatingToolbar.setVisibility(hasVideos && showToolbar ? View.VISIBLE : View.GONE);
+        revealPill.setVisibility(hasVideos && !showToolbar ? View.VISIBLE : View.GONE);
+        add.setText(context.getString(R.string.add_count, panes.size(), CAPACITY));
+        if (emptyPlaylistButton != null && playlistStore != null) {
+            int plCount = playlistStore.size();
+            int discCount = discoveryStore == null ? 0 : discoveryStore.getActiveCount();
+            boolean hasSeeds = discoveryConfigStore != null && discoveryConfigStore.size() > 0;
+            emptyPlaylistButton.setVisibility((plCount > 0 || discCount > 0 || hasSeeds) ? View.VISIBLE : View.GONE);
+            emptyPlaylistButton.setText(context.getString(R.string.open_playlist_count, plCount + discCount));
+        }
+        callbacks.onPlayerChromeChanged();
+    }
+
+    // ---- Stage layout & auto-tiling ----
+
+    private boolean hasUnplacedPanes() {
+        for (VideoPane pane : panes) {
+            if (!pane.placed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void syncStageLayout() {
+        if (stageWidth <= 0 || stageHeight <= 0 || panes.isEmpty()) {
+            return;
+        }
+        boolean allUnplacedFresh = true;
+        for (VideoPane pane : panes) {
+            if (pane.placed || pane.hasSavedRatios) {
+                allUnplacedFresh = false;
+                break;
+            }
+        }
+        if (allUnplacedFresh) {
+            arrangeAllInSlots();
+            return;
+        }
+        for (int index = 0; index < panes.size(); index++) {
+            VideoPane pane = panes.get(index);
+            if (pane.hasSavedRatios) {
+                float targetW = clampWidth(pane.aspectRatio, pane.savedWidthRatio * stageWidth);
+                float targetH = targetW / pane.aspectRatio;
+                float targetX = clamp(pane.savedXRatio * stageWidth, 0f, Math.max(0f, stageWidth - targetW));
+                float targetY = clamp(pane.savedYRatio * stageHeight, 0f, Math.max(0f, stageHeight - targetH));
+                pane.hasSavedRatios = false;
+                pane.maximized = false;
+                pane.applyBounds(targetX, targetY, targetW);
+            } else if (!pane.placed) {
+                placeAdditionalPane(pane, index);
+            } else {
+                float targetW = clampWidth(pane.aspectRatio, pane.width);
+                float targetH = targetW / pane.aspectRatio;
+                float targetX = clamp(pane.x, 0f, Math.max(0f, stageWidth - targetW));
+                float targetY = clamp(pane.y, 0f, Math.max(0f, stageHeight - targetH));
+                pane.applyBounds(targetX, targetY, targetW);
+            }
+        }
+    }
+
+    private void arrangeAllInSlots() {
+        if (stageWidth <= 0 || stageHeight <= 0 || panes.isEmpty()) {
+            return;
+        }
+        int total = panes.size();
+        for (int index = 0; index < total; index++) {
+            VideoPane pane = panes.get(index);
+            pane.maximized = false;
+            pane.userAdjusted = false;
+            pane.hasSavedRatios = false;
+            pane.slotIndex = index;
+            pane.slotTotal = total;
+            fitPaneIntoSlot(pane, index, total);
+        }
+    }
+
+    private void fitPaneIntoSlot(VideoPane pane, int slotIndex, int slotTotal) {
+        int columns = slotTotal >= 3 || (landscape && slotTotal == 2) ? 2 : 1;
+        int rows = (slotTotal + columns - 1) / columns;
+        float gap = dp(context, 4);
+
+        float areaLeft = showToolbar ? safeLeft : 0f;
+        float areaRight = showToolbar ? Math.max(areaLeft + 1f, stageWidth - safeRight) : stageWidth;
+        float areaTop = showToolbar ? safeTop + toolbarHeight + dp(context, 14) : 0f;
+        float areaBottom = showToolbar ? Math.max(areaTop + 1f, stageHeight - safeBottom - dp(context, 4)) : stageHeight;
+        float areaW = Math.max(1f, areaRight - areaLeft);
+        float areaH = Math.max(1f, areaBottom - areaTop);
+
+        float cellW = Math.max(1f, (areaW - gap * (columns - 1)) / columns);
+        float cellH = Math.max(1f, (areaH - gap * (rows - 1)) / rows);
+
+        int row = slotIndex / columns;
+        int col = slotIndex % columns;
+        int itemsInRow = (row == rows - 1) ? (slotTotal - row * columns) : columns;
+        float rowCellW = itemsInRow == 1 ? areaW : cellW;
+        float cellX = areaLeft + (itemsInRow == 1 ? 0f : col * (cellW + gap));
+        float cellY = areaTop + row * (cellH + gap);
+
+        float fitW = Math.min(rowCellW, cellH * pane.aspectRatio);
+        fitW = clampWidth(pane.aspectRatio, fitW);
+        float fitH = fitW / pane.aspectRatio;
+        float x = clamp(cellX + (rowCellW - fitW) / 2f, 0f, Math.max(0f, stageWidth - fitW));
+        float y = clamp(cellY + (cellH - fitH) / 2f, 0f, Math.max(0f, stageHeight - fitH));
+        pane.applyBounds(x, y, fitW);
+    }
+
+    private void placeAdditionalPane(VideoPane pane, int index) {
+        int slot = Math.min(index, CAPACITY - 1);
+        pane.slotIndex = slot;
+        pane.slotTotal = Math.max(2, panes.size());
+        fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
+        stage.bringChildToFront(pane.view);
+    }
+
+    private float minPaneWidth(float aspectRatio) {
+        float minByWidth = dp(context, 128);
+        float minByHeight = dp(context, 80) * aspectRatio;
+        float maxW = maxPaneWidth(aspectRatio);
+        return Math.min(maxW, Math.max(minByWidth, minByHeight));
+    }
+
+    private float maxPaneWidth(float aspectRatio) {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return dp(context, 240);
+        }
+        return Math.max(1f, Math.min(stageWidth, stageHeight * aspectRatio));
+    }
+
+    private float clampWidth(float aspectRatio, float width) {
+        return clamp(width, minPaneWidth(aspectRatio), maxPaneWidth(aspectRatio));
+    }
+
+    // ---- VideoPane.StageCallbacks ----
+
+    @Override
+    public void onBringToFront(VideoPane pane) {
+        stage.bringChildToFront(pane.view);
+    }
+
+    @Override
+    public void onVideoAspectChanged(VideoPane pane, float aspectRatio) {
+        if (stageWidth <= 0 || stageHeight <= 0 || !pane.placed) {
+            return;
+        }
+        if (pane.maximized) {
+            float maxW = maxPaneWidth(aspectRatio);
+            float maxH = maxW / aspectRatio;
+            pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            return;
+        }
+        if (!pane.userAdjusted && pane.slotIndex >= 0 && pane.slotTotal > 0) {
+            fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
+            return;
+        }
+        float oldHeight = pane.view.getHeight() > 0 ? pane.view.getHeight() : pane.height();
+        float centerX = pane.x + pane.width / 2f;
+        float centerY = pane.y + oldHeight / 2f;
+        float newW = clampWidth(aspectRatio, pane.width);
+        float newH = newW / aspectRatio;
+        float newX = clamp(centerX - newW / 2f, 0f, Math.max(0f, stageWidth - newW));
+        float newY = clamp(centerY - newH / 2f, 0f, Math.max(0f, stageHeight - newH));
+        pane.applyBounds(newX, newY, newW);
+    }
+
+    @Override
+    public void onDragStart(VideoPane pane) {
+        pane.maximized = false;
+        pane.userAdjusted = true;
+        dragRawX = pane.x;
+        dragRawY = pane.y;
+    }
+
+    @Override
+    public void onDragBy(VideoPane pane, float dx, float dy) {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        float w = pane.width;
+        float h = pane.height();
+        float maxX = Math.max(0f, stageWidth - w);
+        float maxY = Math.max(0f, stageHeight - h);
+        dragRawX = clamp(dragRawX + dx, 0f, maxX);
+        dragRawY = clamp(dragRawY + dy, 0f, maxY);
+
+        float finalX = dragRawX;
+        float finalY = dragRawY;
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
+        if (snapToEdges) {
+            float snapPx = dp(context, 10);
+            StageSnapHelper.SnapResult sx = StageSnapHelper.snapPositionX(panes, pane, dragRawX, w, stageWidth, snapPx);
+            StageSnapHelper.SnapResult sy = StageSnapHelper.snapPositionY(panes, pane, dragRawY, h, stageHeight, snapPx);
+            finalX = sx.value;
+            finalY = sy.value;
+            guideX = sx.guide;
+            guideY = sy.guide;
+        }
+        snapGuide.setGuides(guideX, guideY);
+        pane.applyBounds(clamp(finalX, 0f, maxX), clamp(finalY, 0f, maxY), w);
+    }
+
+    @Override
+    public void onDragEnd(VideoPane pane) {
+        snapGuide.clear();
+        pane.captureRatios(stageWidth, stageHeight);
+    }
+
+    @Override
+    public void onPinchStart(VideoPane pane) {
+        pane.maximized = false;
+        pane.userAdjusted = true;
+        pinchRawX = pane.x;
+        pinchRawY = pane.y;
+        pinchRawW = pane.width;
+    }
+
+    @Override
+    public void onPinchScale(VideoPane pane, float scaleFactor, float focusRawX, float focusRawY) {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        stage.getLocationOnScreen(stageScreenLocation);
+        float focusX = focusRawX - stageScreenLocation[0];
+        float focusY = focusRawY - stageScreenLocation[1];
+
+        float ar = pane.aspectRatio;
+        float oldW = Math.max(1f, pinchRawW);
+        float oldH = oldW / ar;
+        float maxW = maxPaneWidth(ar);
+        float minW = minPaneWidth(ar);
+
+        float newW = clamp(oldW * scaleFactor, minW, maxW);
+        float newH = newW / ar;
+        float relX = (focusX - pinchRawX) / oldW;
+        float relY = (focusY - pinchRawY) / oldH;
+        pinchRawW = newW;
+        pinchRawX = clamp(focusX - relX * newW, 0f, Math.max(0f, stageWidth - newW));
+        pinchRawY = clamp(focusY - relY * newH, 0f, Math.max(0f, stageHeight - newH));
+
+        float finalW = pinchRawW;
+        float finalX = pinchRawX;
+        float finalY = pinchRawY;
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
+        if (snapToEdges) {
+            float snapPx = dp(context, 10);
+            if (Math.abs(finalW - maxW) <= snapPx) {
+                finalW = maxW;
+            }
+            float finalH = finalW / ar;
+            StageSnapHelper.SnapResult sx = StageSnapHelper.snapPositionX(
+                    panes, pane, clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)), finalW, stageWidth, snapPx);
+            StageSnapHelper.SnapResult sy = StageSnapHelper.snapPositionY(
+                    panes, pane, clamp(finalY, 0f, Math.max(0f, stageHeight - finalH)), finalH, stageHeight, snapPx);
+            finalX = sx.value;
+            finalY = sy.value;
+            guideX = sx.guide;
+            guideY = sy.guide;
+        }
+        snapGuide.setGuides(guideX, guideY);
+        float finalH = finalW / ar;
+        pane.applyBounds(
+                clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)),
+                clamp(finalY, 0f, Math.max(0f, stageHeight - finalH)),
+                finalW);
+    }
+
+    @Override
+    public void onPinchEnd(VideoPane pane) {
+        snapGuide.clear();
+        pane.captureRatios(stageWidth, stageHeight);
+    }
+
+    @Override
+    public void onCornerResizeStart(VideoPane pane) {
+        pane.maximized = false;
+        pane.userAdjusted = true;
+    }
+
+    @Override
+    public void onCornerResizeTo(VideoPane pane, float targetWidth) {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        float ar = pane.aspectRatio;
+        float minW = minPaneWidth(ar);
+        float maxWAtAnchor = Math.min(stageWidth - pane.x, (stageHeight - pane.y) * ar);
+        float effectiveMax = Math.max(minW, Math.min(maxPaneWidth(ar), maxWAtAnchor));
+        float width = clamp(targetWidth, minW, effectiveMax);
+
+        float guideX = Float.NaN;
+        float guideY = Float.NaN;
+        if (snapToEdges) {
+            float snapPx = dp(context, 10);
+            StageSnapHelper.CornerSnapResult sr = StageSnapHelper.snapCornerResizeWidth(
+                    panes, pane, width, minW, effectiveMax, stageWidth, stageHeight, snapPx);
+            width = sr.width;
+            guideX = sr.guideX;
+            guideY = sr.guideY;
+        }
+        snapGuide.setGuides(guideX, guideY);
+        float height = width / ar;
+        float clampedX = clamp(pane.x, 0f, Math.max(0f, stageWidth - width));
+        float clampedY = clamp(pane.y, 0f, Math.max(0f, stageHeight - height));
+        pane.applyBounds(clampedX, clampedY, width);
+    }
+
+    @Override
+    public void onCornerResizeEnd(VideoPane pane) {
+        snapGuide.clear();
+        pane.captureRatios(stageWidth, stageHeight);
+    }
+
+    @Override
+    public void onToggleMaximize(VideoPane pane) {
+        if (stageWidth <= 0 || stageHeight <= 0) {
+            return;
+        }
+        stage.bringChildToFront(pane.view);
+        pane.userAdjusted = true;
+        if (!pane.maximized) {
+            pane.restoreX = pane.x;
+            pane.restoreY = pane.y;
+            pane.restoreWidth = pane.width;
+            pane.maximized = true;
+            float maxW = maxPaneWidth(pane.aspectRatio);
+            float maxH = maxW / pane.aspectRatio;
+            pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+        } else {
+            pane.maximized = false;
+            float w = clampWidth(pane.aspectRatio, pane.restoreWidth);
+            float h = w / pane.aspectRatio;
+            float x = clamp(pane.restoreX, 0f, Math.max(0f, stageWidth - w));
+            float y = clamp(pane.restoreY, 0f, Math.max(0f, stageHeight - h));
+            pane.applyBounds(x, y, w);
+        }
+        pane.captureRatios(stageWidth, stageHeight);
+    }
+
+    @Override
+    public void onPaneSelected(VideoPane pane) {
+        if (pane != null && panes.contains(pane)) {
+            stage.bringChildToFront(pane.view);
+            openSidebar(pane);
+        }
+    }
+
+    @Override
+    public void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry) {
+        if (pane == null || expiredSource == null || !panes.contains(pane)) {
+            return;
+        }
+        final String sourceId = expiredSource.id;
+        final Uri oldUri = expiredSource.uri;
+        final String pageUrl = expiredSource.pageUrl;
+        linkRefresher.refresh(pane, expiredSource, new VideoLinkRefresher.Callback() {
+            @Override
+            public void onRefreshed(VideoSource refreshedSource) {
+                playlistStore.updateSource(sourceId, oldUri, refreshedSource);
+                discoveryStore.updateRefreshedSourceByPageUrl(pageUrl, refreshedSource);
+                categoryArchiveStore.updateRefreshedSourceByPageUrl(pageUrl, refreshedSource);
+                if (panes.contains(pane) && sourceId.equals(pane.getSource().id)) {
+                    pane.applyRefreshedSource(refreshedSource);
+                    refreshSidebar();
+                }
+            }
+
+            @Override
+            public void onRefreshFailed() {
+                if (panes.contains(pane) && sourceId.equals(pane.getSource().id)) {
+                    pane.onSourceRefreshFailed();
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onOpenSourcePage(String pageUrl) {
+        if (pageUrl != null && !pageUrl.isBlank()) {
+            callbacks.onOpenUrlInBrowser(pageUrl);
+        }
+    }
+
+    @Override
+    public boolean isSidebarOpen() {
+        return sidebar != null && sidebar.isOpen();
+    }
+
+    // ---- Sidebar & playlist management ----
+
+    private PlaylistSidebarView buildSidebar() {
+        return new PlaylistSidebarView(context, new PlaylistSidebarView.Callbacks() {
+            @Override
+            public void onItemClick(VideoSource source) {
+                handlePlaylistItemClick(source);
+            }
+
+            @Override
+            public void onOpenInNewPane(VideoSource source) {
+                openSourceInNewPane(source);
+            }
+
+            @Override
+            public void onRemoveItem(VideoSource source) {
+                playlistStore.removeById(source.id);
+            }
+
+            @Override
+            public void onArchiveToCategory(VideoSource source) {
+                showPickCategoriesDialog(source);
+            }
+
+            @Override
+            public void onMoveItem(int fromIndex, int toIndex) {
+                playlistStore.move(fromIndex, toIndex);
+            }
+
+            @Override
+            public void onClearPlaylist() {
+                confirmClearPlaylist();
+            }
+
+            @Override
+            public void onOpenWebBrowser() {
+                closeSidebar();
+                callbacks.onOpenBrowserRequested();
+            }
+
+            @Override
+            public void onOpenLocalPicker() {
+                callbacks.onOpenLocalPickerRequested();
+            }
+
+            @Override
+            public void onCloseSidebar() {
+                closeSidebar();
+            }
+
+            @Override
+            public void onDiscoveredItemClick(DiscoveredVideo item) {
+                handleDiscoveredItemClick(item);
+            }
+
+            @Override
+            public void onOpenDiscoveredInNewPane(DiscoveredVideo item) {
+                openDiscoveredInNewPane(item);
+            }
+
+            @Override
+            public void onPromoteDiscoveredItem(DiscoveredVideo item) {
+                if (item != null && discoveryStore.promoteToPlaylist(item.id, playlistStore, interestProfileStore)) {
+                    toast(R.string.discovery_promoted_toast);
+                }
+            }
+
+            @Override
+            public void onDismissDiscoveredItem(DiscoveredVideo item) {
+                if (item != null && discoveryStore.dismissItem(item.id, interestProfileStore)) {
+                    toast(R.string.discovery_dismissed_toast);
+                }
+            }
+
+            @Override
+            public void onTriggerDiscoveryScan() {
+                handleTriggerDiscoveryScan();
+            }
+
+            @Override
+            public void onOpenDiscoverySettings() {
+                closeSidebar();
+                callbacks.onOpenDiscoverySettingsRequested();
+            }
+
+            @Override
+            public void onClearDiscoveredList() {
+                confirmClearDiscoveredList();
+            }
+        });
+    }
+
+    private int computeSidebarWidth(int containerWidth) {
+        int preferred = dp(context, 296);
+        int maxAllowed = Math.max(dp(context, 220), Math.round(containerWidth * 0.78f));
+        return Math.min(preferred, maxAllowed);
+    }
+
+    private void updateSidebarWidth() {
+        if (sidebar == null || stageWidth <= 0) {
+            return;
+        }
+        int targetW = computeSidebarWidth(stageWidth);
+        ViewGroup.LayoutParams lp = sidebar.getLayoutParams();
+        if (lp != null && lp.width != targetW) {
+            lp.width = targetW;
+            sidebar.setLayoutParams(lp);
+        }
+    }
+
+    private void openSidebar(VideoPane targetPane) {
+        setSelectedPane(targetPane);
+        if (!sidebar.isOpen()) {
+            sidebar.setOpen(true);
+        }
+        refreshSidebar();
+    }
+
+    private void closeSidebar() {
+        setSelectedPane(null);
+        if (sidebar != null && sidebar.isOpen()) {
+            sidebar.setOpen(false);
+        }
+    }
+
+    private void setSelectedPane(VideoPane pane) {
+        if (selectedPane == pane) {
+            return;
+        }
+        if (selectedPane != null) {
+            selectedPane.setSelected(false);
+        }
+        selectedPane = (pane != null && panes.contains(pane)) ? pane : null;
+        if (selectedPane != null) {
+            selectedPane.setSelected(true);
+        }
+    }
+
+    private void onPlaylistUpdated() {
+        if (hostStarted && active) {
+            consumePendingBrowserVideos();
+        }
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    private void onDiscoveryUpdated() {
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    private void refreshSidebar() {
+        if (sidebar == null || playlistStore == null) {
+            return;
+        }
+        if (selectedPane != null && !panes.contains(selectedPane)) {
+            selectedPane.setSelected(false);
+            selectedPane = null;
+        }
+        int targetIndex = selectedPane == null ? -1 : panes.indexOf(selectedPane);
+        String targetTitle = selectedPane == null ? null : selectedPane.getTitle();
+        Map<Uri, List<Integer>> activeMap = new LinkedHashMap<>();
+        for (int i = 0; i < panes.size(); i++) {
+            Uri uri = panes.get(i).getUri();
+            activeMap.computeIfAbsent(uri, k -> new ArrayList<>()).add(i + 1);
+        }
+        DiscoveryConfigStore.DiscoverySettings settings = discoveryConfigStore.getSettings();
+        DiscoveryEngine.RunSnapshot snap = BackgroundDiscoveryService.getLastSnapshot();
+        PlaylistSidebarView.DiscoveryUiState discState = new PlaylistSidebarView.DiscoveryUiState(
+                discoveryStore.getActiveItems(),
+                discoveryStore.getUnwatchedCount(),
+                settings.lowWatermark,
+                !discoveryConfigStore.getEnabled().isEmpty(),
+                snap);
+        sidebar.render(playlistStore.getAll(), discState, targetIndex, targetTitle, activeMap, panes.size() < CAPACITY);
+    }
+
+    private void handleDiscoveredItemClick(DiscoveredVideo item) {
+        if (item == null || item.source == null) {
+            return;
+        }
+        handlePlaylistItemClick(item.source);
+        discoveryStore.markPlayed(item.id, interestProfileStore);
+    }
+
+    private void openDiscoveredInNewPane(DiscoveredVideo item) {
+        if (item == null || item.source == null) {
+            return;
+        }
+        openSourceInNewPane(item.source);
+        discoveryStore.markPlayed(item.id, interestProfileStore);
+    }
+
+    private void handleTriggerDiscoveryScan() {
+        if (BackgroundDiscoveryService.isRunning()) {
+            BackgroundDiscoveryService.stopRunning(context);
+            return;
+        }
+        if (discoveryConfigStore.getEnabled().isEmpty()) {
+            toast(R.string.discovery_scan_need_seed_toast);
+            closeSidebar();
+            callbacks.onOpenDiscoverySettingsRequested();
+            return;
+        }
+        if (BackgroundDiscoveryService.startManualRun(context)) {
+            toast(R.string.discovery_scan_started_toast);
+            refreshSidebar();
+        }
+    }
+
+    private void confirmClearDiscoveredList() {
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.playlist_clear)
+                .setMessage(R.string.discovery_clear_list_confirm)
+                .setPositiveButton(R.string.confirm, (dialog, which) -> {
+                    discoveryStore.clearActiveItems();
+                    toast(R.string.discovery_list_cleared);
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void handlePlaylistItemClick(VideoSource source) {
+        if (source == null) {
+            return;
+        }
+        if (selectedPane != null && panes.contains(selectedPane)) {
+            int paneNum = panes.indexOf(selectedPane) + 1;
+            linkRefresher.cancelForTag(selectedPane);
+            selectedPane.replaceSource(source);
+            refreshSidebar();
+            toast(R.string.replaced_pane_toast, paneNum);
+        } else {
+            openSourceInNewPane(source);
+        }
+    }
+
+    private void openSourceInNewPane(VideoSource source) {
+        if (source == null) {
+            return;
+        }
+        if (panes.size() >= CAPACITY) {
+            toast(R.string.capacity_reached, CAPACITY);
+            return;
+        }
+        List<VideoSource> single = new ArrayList<>(1);
+        single.add(source);
+        int addedOnStage = attachSourcesToStage(single);
+        if (addedOnStage > 0) {
+            refreshSidebar();
+        } else {
+            toast(R.string.duplicates_skipped);
+        }
+    }
+
+    private void confirmClearPlaylist() {
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.playlist_clear)
+                .setMessage(R.string.playlist_clear_confirm)
+                .setPositiveButton(R.string.confirm, (dialog, which) -> {
+                    playlistStore.clear();
+                    toast(R.string.playlist_cleared);
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showPickCategoriesDialog(VideoSource source) {
+        if (source == null) {
+            return;
+        }
+        List<VideoCategory> categories = categoryArchiveStore.getCategories();
+        if (categories.isEmpty()) {
+            showQuickCreateCategoryDialog(source);
+            return;
+        }
+        java.util.Set<String> existingIds = categoryArchiveStore.getCategoryIdsContaining(source);
+        String[] labels = new String[categories.size()];
+        boolean[] checked = new boolean[categories.size()];
+        for (int i = 0; i < categories.size(); i++) {
+            VideoCategory cat = categories.get(i);
+            labels[i] = cat.name;
+            checked[i] = existingIds.contains(cat.id);
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.archive_pick_categories_title)
+                .setMultiChoiceItems(labels, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton(R.string.confirm, (dialog, which) -> {
+                    java.util.Set<String> targetIds = new LinkedHashSet<>();
+                    for (int i = 0; i < categories.size(); i++) {
+                        if (checked[i]) {
+                            targetIds.add(categories.get(i).id);
+                        }
+                    }
+                    categoryArchiveStore.setVideoCategories(source, targetIds);
+                    toast(R.string.archive_pick_categories_saved);
+                })
+                .setNeutralButton(R.string.archive_new_category, (dialog, which) ->
+                        showQuickCreateCategoryDialog(source))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showQuickCreateCategoryDialog(VideoSource sourceToArchive) {
+        LinearLayout form = column(context);
+        int pad = dp(context, 18);
+        form.setPadding(pad, dp(context, 12), pad, dp(context, 4));
+
+        EditText nameInput = new EditText(context);
+        nameInput.setHint(R.string.archive_category_name_hint);
+        nameInput.setSingleLine(true);
+        form.addView(nameInput, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        EditText keywordsInput = new EditText(context);
+        keywordsInput.setHint(R.string.archive_category_keywords_hint);
+        keywordsInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        keywordsInput.setMaxLines(3);
+        LinearLayout.LayoutParams kwLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        kwLp.topMargin = dp(context, 10);
+        form.addView(keywordsInput, kwLp);
+
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.archive_add_category_title)
+                .setView(form)
+                .setPositiveButton(R.string.confirm, (dialog, which) -> {
+                    String name = nameInput.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        toast(R.string.archive_category_name_empty);
+                        return;
+                    }
+                    List<String> keywords = VideoCategory.parseKeywords(keywordsInput.getText().toString());
+                    VideoCategory created = categoryArchiveStore.createCategory(name, keywords, true);
+                    if (created != null && sourceToArchive != null) {
+                        categoryArchiveStore.archiveToCategory(created.id, sourceToArchive, "");
+                        toast(R.string.archive_pick_categories_saved);
+                    }
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    // ---- Add menu, paste links & pane playback management ----
+
+    private void showAddMenu(View anchor) {
+        LinearLayout panel = column(context);
+        panel.setPadding(dp(context, 10), dp(context, 10), dp(context, 10), dp(context, 10));
+
+        Button localBtn = button(context, R.string.add_local_videos, false);
+        localBtn.setOnClickListener(v -> {
+            if (addMenu != null) {
+                addMenu.dismiss();
+            }
+            callbacks.onOpenLocalPickerRequested();
+        });
+        LinearLayout.LayoutParams localLp = new LinearLayout.LayoutParams(MATCH, dp(context, 38));
+        localLp.bottomMargin = dp(context, 8);
+        panel.addView(localBtn, localLp);
+
+        Button webBtn = button(context, R.string.add_web_videos, true);
+        webBtn.setOnClickListener(v -> {
+            if (addMenu != null) {
+                addMenu.dismiss();
+            }
+            callbacks.onOpenBrowserRequested();
+        });
+        LinearLayout.LayoutParams webLp = new LinearLayout.LayoutParams(MATCH, dp(context, 38));
+        webLp.bottomMargin = dp(context, 8);
+        panel.addView(webBtn, webLp);
+
+        Button pasteBtn = button(context, R.string.add_paste_links, false);
+        pasteBtn.setOnClickListener(v -> {
+            if (addMenu != null) {
+                addMenu.dismiss();
+            }
+            showPasteLinksDialog();
+        });
+        panel.addView(pasteBtn, new LinearLayout.LayoutParams(MATCH, dp(context, 38)));
+
+        addMenu = panelPopup(panel, 212);
+        addMenu.setOnDismissListener(() -> addMenu = null);
+        addMenu.showAsDropDown(anchor, 0, dp(context, 8), Gravity.START);
+    }
+
+    private void showPasteLinksDialog() {
+        EditText input = new EditText(context);
+        input.setHint(R.string.paste_links_hint);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setMinLines(3);
+        input.setMaxLines(6);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        int pad = dp(context, 16);
+        input.setPadding(pad, dp(context, 12), pad, dp(context, 12));
+
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.paste_links_title)
+                .setView(input)
+                .setPositiveButton(R.string.confirm, (dialog, which) -> handlePastedLinks(input.getText().toString()))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void handlePastedLinks(String raw) {
+        if (raw == null || raw.isBlank()) {
+            toast(R.string.paste_links_empty);
+            return;
+        }
+        String[] lines = raw.split("\\r?\\n");
+        List<VideoSource> directSources = new ArrayList<>();
+        int sniffQueued = 0;
+        for (String line : lines) {
+            String url = VideoSniffer.extractFirstUrl(line);
+            if (url == null) {
+                continue;
+            }
+            String title = VideoSniffer.extractTitleFromSharedText(line, url);
+            String mime = VideoSniffer.detectMimeFromUrl(Uri.parse(url));
+            if (mime != null) {
+                directSources.add(VideoSource.web(url, title, mime, null, null, null));
+            } else {
+                BackgroundSniffService.enqueue(context, url, title, null);
+                sniffQueued++;
+            }
+        }
+        if (directSources.isEmpty() && sniffQueued == 0) {
+            toast(R.string.paste_links_empty);
+            return;
+        }
+        if (!directSources.isEmpty()) {
+            List<VideoSource> newlyAdded = playlistStore.addAll(directSources, false);
+            int addedOnStage = attachSourcesToStage(directSources);
+            refreshSidebar();
+            if (addedOnStage > 0) {
+                toast(R.string.added_to_playlist, playlistStore.size());
+            } else if (!newlyAdded.isEmpty()) {
+                toast(R.string.added_to_playlist_only, playlistStore.size());
+            }
+        }
+        if (sniffQueued > 0) {
+            toast(R.string.share_sniffing_background);
+        }
+    }
+
+    private void consumePendingBrowserVideos() {
+        List<VideoSource> pending = playlistStore.consumePendingForStage();
+        if (pending.isEmpty()) {
+            return;
+        }
+        int addedOnStage = attachSourcesToStage(pending);
+        if (addedOnStage > 0 && addedOnStage < pending.size()) {
+            toast(R.string.some_skipped, CAPACITY);
+        } else if (addedOnStage > 0) {
+            toast(R.string.added_to_playlist, playlistStore.size());
+        } else {
+            toast(R.string.added_to_playlist_only, playlistStore.size());
+        }
+    }
+
+    private int attachSourcesToStage(List<VideoSource> sources) {
+        int originalSize = panes.size();
+        for (VideoSource source : sources) {
+            if (panes.stream().anyMatch(pane -> pane.getUri().equals(source.uri))) {
+                continue;
+            }
+            if (panes.size() == CAPACITY) {
+                break;
+            }
+            VideoPane pane = createPane(source);
+            panes.add(pane);
+            stage.addView(pane.view);
+        }
+        int addedCount = panes.size() - originalSize;
+        if (addedCount > 0) {
+            updateStageChrome();
+            if (stageWidth > 0 && stageHeight > 0) {
+                if (originalSize == 0) {
+                    arrangeAllInSlots();
+                } else {
+                    for (int index = originalSize; index < panes.size(); index++) {
+                        placeAdditionalPane(panes.get(index), index);
+                    }
+                }
+            }
+            if (hostStarted) {
+                for (int index = originalSize; index < panes.size(); index++) {
+                    panes.get(index).start();
+                }
+            }
+        }
+        return addedCount;
+    }
+
+    private VideoPane createPane(VideoSource source) {
+        VideoPane pane = new VideoPane(context, source, compact,
+                showControls, showTitles, alwaysShowResize,
+                this::onPlaybackChanged, this::remove, this);
+        pane.setAudioFocus(focusVolume, focusSuspended);
+        return pane;
+    }
+
+    private String displayName(Uri uri) {
+        try (Cursor cursor = context.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME},
+                null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(0);
+                if (name != null && !name.isBlank()) {
+                    return name;
+                }
+            }
+        } catch (SecurityException | IllegalArgumentException ignored) {
+            // The playback surface can report a problem opening the URI.
+        }
+        return context.getString(R.string.unknown_video);
+    }
+
+    private void setAllPlaying(boolean playing) {
+        for (VideoPane pane : panes) {
+            pane.setPlaying(playing);
+        }
+        onPlaybackChanged();
+    }
+
+    private void onPlaybackChanged() {
+        callbacks.onPlayerChromeChanged();
+        updateAudioFocus();
+    }
+
+    private void updateAudioFocus() {
+        if (!hostStarted || !active || panes.stream().noneMatch(VideoPane::wantsAudio)) {
+            abandonAudioFocus();
+        } else if (!audioFocusRequested) {
+            int result = audioManager.requestAudioFocus(audioFocusRequest);
+            audioFocusRequested = result != AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+            setAudioFocus(result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED ? 1f : 0f,
+                    result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED);
+        }
+    }
+
+    private void onAudioFocusChanged(int change) {
+        if (!audioFocusRequested) {
+            return;
+        }
+        switch (change) {
+            case AudioManager.AUDIOFOCUS_GAIN -> setAudioFocus(1f, false);
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> setAudioFocus(0.2f, false);
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> setAudioFocus(0f, true);
+            case AudioManager.AUDIOFOCUS_LOSS -> {
+                for (VideoPane pane : panes) {
+                    if (pane.wantsAudio()) {
+                        pane.setPlaying(false);
+                    }
+                }
+                abandonAudioFocus();
+            }
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioFocusRequested) {
+            audioFocusRequested = false;
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+            setAudioFocus(0f, false);
+        }
+    }
+
+    private void setAudioFocus(float volume, boolean suspended) {
+        if (focusVolume != volume || focusSuspended != suspended) {
+            focusVolume = volume;
+            focusSuspended = suspended;
+            for (VideoPane pane : panes) {
+                pane.setAudioFocus(volume, suspended);
+            }
+        }
+    }
+
+    private void remove(VideoPane pane) {
+        if (pane == selectedPane) {
+            setSelectedPane(null);
+        }
+        linkRefresher.cancelForTag(pane);
+        panes.remove(pane);
+        pane.stop();
+        stage.removeView(pane.view);
+        updateStageChrome();
+        refreshSidebar();
+        onPlaybackChanged();
+    }
+
+    private void toast(int resource, Object... arguments) {
+        Toast.makeText(context, context.getString(resource, arguments), Toast.LENGTH_SHORT).show();
+    }
+}

@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.core;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -24,47 +24,47 @@ import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
-final class PlayerTheme {
-    static final int BACKGROUND = 0xffffffff;
-    static final int SURFACE_SUBTLE = 0xfff4f5f7;
-    static final int PANEL = 0xffffffff;
-    static final int PANEL_TRANSLUCENT = 0xf2ffffff;
-    static final int VIDEO = 0xff0d1016;
-    static final int ON_VIDEO = 0xfff5f7fa;
-    static final int BORDER = 0xffe6e9ef;
-    static final int DIVIDER = 0xffeceef2;
-    static final int FOREGROUND = 0xff1a1d24;
-    static final int SECONDARY = 0xff7b8290;
-    static final int ACCENT = 0xff2f6bff;
-    static final int ACCENT_SOFT = 0xffeaf1ff;
-    static final int ON_ACCENT = 0xffffffff;
+public final class PlayerTheme {
+    public static final int BACKGROUND = 0xffffffff;
+    public static final int SURFACE_SUBTLE = 0xfff4f5f7;
+    public static final int PANEL = 0xffffffff;
+    public static final int PANEL_TRANSLUCENT = 0xf2ffffff;
+    public static final int VIDEO = 0xff0d1016;
+    public static final int ON_VIDEO = 0xfff5f7fa;
+    public static final int BORDER = 0xffe6e9ef;
+    public static final int DIVIDER = 0xffeceef2;
+    public static final int FOREGROUND = 0xff1a1d24;
+    public static final int SECONDARY = 0xff7b8290;
+    public static final int ACCENT = 0xff2f6bff;
+    public static final int ACCENT_SOFT = 0xffeaf1ff;
+    public static final int ON_ACCENT = 0xffffffff;
 
     private PlayerTheme() {}
 
-    static int dp(Context context, int value) {
+    public static int dp(Context context, int value) {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
-    static LinearLayout column(Context context) {
+    public static LinearLayout column(Context context) {
         LinearLayout layout = new LinearLayout(context);
         layout.setOrientation(LinearLayout.VERTICAL);
         return layout;
     }
 
-    static LinearLayout row(Context context) {
+    public static LinearLayout row(Context context) {
         LinearLayout layout = new LinearLayout(context);
         layout.setGravity(Gravity.CENTER_VERTICAL);
         return layout;
     }
 
-    static TextView text(Context context, int size, int color) {
+    public static TextView text(Context context, int size, int color) {
         TextView view = new TextView(context);
         view.setTextSize(size);
         view.setTextColor(color);
         return view;
     }
 
-    static GradientDrawable shape(Context context, int color, int radius, int border) {
+    public static GradientDrawable shape(Context context, int color, int radius, int border) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
         drawable.setCornerRadius(dp(context, radius));
@@ -74,7 +74,7 @@ final class PlayerTheme {
         return drawable;
     }
 
-    static GradientDrawable borderStroke(Context context, int radius, int border, int widthDp) {
+    public static GradientDrawable borderStroke(Context context, int radius, int border, int widthDp) {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(0x00000000);
         drawable.setCornerRadius(dp(context, radius));
@@ -82,14 +82,14 @@ final class PlayerTheme {
         return drawable;
     }
 
-    static GradientDrawable gradientScrim(boolean topDown) {
+    public static GradientDrawable gradientScrim(boolean topDown) {
         GradientDrawable.Orientation orientation = topDown
                 ? GradientDrawable.Orientation.TOP_BOTTOM
                 : GradientDrawable.Orientation.BOTTOM_TOP;
         return new GradientDrawable(orientation, new int[]{0xd60b1012, 0x6e0b1012, 0x000b1012});
     }
 
-    static Button button(Context context, int label, boolean primary) {
+    public static Button button(Context context, int label, boolean primary) {
         Button button = new Button(context);
         button.setText(label);
         button.setTextSize(13);
@@ -109,7 +109,7 @@ final class PlayerTheme {
         return button;
     }
 
-    static ImageButton iconButton(Context context, Symbol symbol, int color) {
+    public static ImageButton iconButton(Context context, Symbol symbol, int color) {
         ImageButton button = new ImageButton(context);
         button.setPadding(0, 0, 0, 0);
         button.setScaleType(ImageButton.ScaleType.CENTER);
@@ -119,7 +119,7 @@ final class PlayerTheme {
         return button;
     }
 
-    static Switch styledSwitch(Context context, int labelRes, boolean checked) {
+    public static Switch styledSwitch(Context context, int labelRes, boolean checked) {
         Switch sw = new Switch(context);
         sw.setText(labelRes);
         sw.setTextColor(FOREGROUND);
@@ -134,13 +134,13 @@ final class PlayerTheme {
         return sw;
     }
 
-    static View divider(Context context) {
+    public static View divider(Context context) {
         View line = new View(context);
         line.setBackgroundColor(DIVIDER);
         return line;
     }
 
-    static void styleSeekBar(Context context, SeekBar bar) {
+    public static void styleSeekBar(Context context, SeekBar bar) {
         int trackHeight = dp(context, 3);
         int thumbSize = dp(context, 12);
 
@@ -174,7 +174,7 @@ final class PlayerTheme {
         bar.setPadding(dp(context, 6), 0, dp(context, 6), 0);
     }
 
-    static PopupWindow panelPopup(View content, int widthDp) {
+    public static PopupWindow panelPopup(View content, int widthDp) {
         Context context = content.getContext();
         PopupWindow popup = new PopupWindow(content, dp(context, widthDp),
                 ViewGroup.LayoutParams.WRAP_CONTENT, true);
@@ -184,23 +184,24 @@ final class PlayerTheme {
         return popup;
     }
 
-    enum Symbol {
+    public enum Symbol {
         PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR,
-        PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER, HOME, MORE, STAR, GRID
+        PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER, HOME, MORE, STAR, GRID,
+        VIDEO_SCREEN, CHEVRON_DOWN, SEARCH, LOCK, DOWNLOAD, CAPTURE, HISTORY
     }
 
-    static final class ControlIcon extends Drawable {
+    public static final class ControlIcon extends Drawable {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final int size;
         private final Symbol symbol;
 
-        ControlIcon(Context context, Symbol symbol, int color) {
+        public ControlIcon(Context context, Symbol symbol, int color) {
             this(context, symbol, color, 18);
         }
 
-        ControlIcon(Context context, Symbol symbol, int color, int sizeDp) {
+        public ControlIcon(Context context, Symbol symbol, int color, int sizeDp) {
             this.symbol = symbol;
             size = dp(context, sizeDp);
             paint.setColor(color);
@@ -394,6 +395,65 @@ final class PlayerTheme {
                     canvas.drawRoundRect(13.4f, 4.2f, 19.8f, 10.6f, 1.6f, 1.6f, paint);
                     canvas.drawRoundRect(4.2f, 13.4f, 10.6f, 19.8f, 1.6f, 1.6f, paint);
                     canvas.drawRoundRect(13.4f, 13.4f, 19.8f, 19.8f, 1.6f, 1.6f, paint);
+                }
+                case VIDEO_SCREEN -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(3.2f, 4.5f, 20.8f, 19.5f, 3.0f, 3.0f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    path.moveTo(10.0f, 8.8f);
+                    path.lineTo(16.0f, 12.0f);
+                    path.lineTo(10.0f, 15.2f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                }
+                case CHEVRON_DOWN -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    path.moveTo(6.5f, 9.5f);
+                    path.lineTo(12.0f, 15.0f);
+                    path.lineTo(17.5f, 9.5f);
+                    canvas.drawPath(path, paint);
+                }
+                case SEARCH -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawCircle(10.8f, 10.8f, 6.2f, paint);
+                    canvas.drawLine(15.4f, 15.4f, 20.0f, 20.0f, paint);
+                }
+                case LOCK -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(5.5f, 10.5f, 18.5f, 19.5f, 2.2f, 2.2f, paint);
+                    canvas.drawArc(8.2f, 4.5f, 15.8f, 12.5f, 180, 180, false, paint);
+                }
+                case DOWNLOAD -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(12, 4.5f, 12, 14.5f, paint);
+                    path.moveTo(8, 10.8f);
+                    path.lineTo(12, 14.8f);
+                    path.lineTo(16, 10.8f);
+                    canvas.drawPath(path, paint);
+                    canvas.drawLine(5, 19, 19, 19, paint);
+                }
+                case CAPTURE -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(4, 9, 4, 4, paint);
+                    canvas.drawLine(4, 4, 9, 4, paint);
+                    canvas.drawLine(15, 4, 20, 4, paint);
+                    canvas.drawLine(20, 4, 20, 9, paint);
+                    canvas.drawLine(4, 15, 4, 20, paint);
+                    canvas.drawLine(4, 20, 9, 20, paint);
+                    canvas.drawLine(15, 20, 20, 20, paint);
+                    canvas.drawLine(20, 20, 20, 15, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    path.moveTo(10, 8.8f);
+                    path.lineTo(15.2f, 12);
+                    path.lineTo(10, 15.2f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+                }
+                case HISTORY -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawCircle(12, 12, 8.2f, paint);
+                    canvas.drawLine(12, 7.5f, 12, 12, paint);
+                    canvas.drawLine(12, 12, 15, 14, paint);
                 }
             }
             canvas.restore();

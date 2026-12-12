@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.sniffer;
 
 import android.net.Uri;
 import android.webkit.CookieManager;
@@ -7,6 +7,8 @@ import android.webkit.WebResourceRequest;
 import androidx.annotation.OptIn;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.UnstableApi;
+
+import com.local.multivideo.core.VideoSource;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -17,10 +19,12 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-final class VideoSniffer {
-    static final String JS_BRIDGE_NAME = "MultiVideoSniffer";
+public final class VideoSniffer {
+    public static final String JS_BRIDGE_NAME = "MultiVideoSniffer";
+    private static final Pattern SHARED_URL_PATTERN = Pattern.compile("https?://[^\\s<>\"'\\u4e00-\\u9fff]+",
+            Pattern.CASE_INSENSITIVE);
 
-    static final String DOM_SCAN_JS = """
+    public static final String DOM_SCAN_JS = """
             (function() {
               if (!window.MultiVideoSniffer) return;
               function resolveUrl(raw, base) {
@@ -151,14 +155,14 @@ final class VideoSniffer {
 
     private VideoSniffer() {}
 
-    static String cleanMobileUserAgent(String rawUa) {
+    public static String cleanMobileUserAgent(String rawUa) {
         if (rawUa == null || rawUa.isBlank()) {
             return "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
         }
         return rawUa.replace("; wv)", ")").replace("; wv;", ";");
     }
 
-    static VideoSource inspectRequest(WebResourceRequest request, String pageUrl,
+    public static VideoSource inspectRequest(WebResourceRequest request, String pageUrl,
                                       String pageTitle, String fallbackUserAgent) {
         if (request == null || request.getUrl() == null) {
             return null;
@@ -182,7 +186,7 @@ final class VideoSniffer {
         return VideoSource.web(url, title, mimeType, headers, pageUrl, null);
     }
 
-    static VideoSource inspectDomVideo(String mediaUrl, String domTitle, String posterUrl,
+    public static VideoSource inspectDomVideo(String mediaUrl, String domTitle, String posterUrl,
                                        String rawMime, String pageUrl, String userAgent) {
         if (mediaUrl == null || mediaUrl.isBlank()) {
             return null;
@@ -200,7 +204,7 @@ final class VideoSniffer {
         return VideoSource.web(uri.toString(), title, mimeType, headers, pageUrl, posterUrl);
     }
 
-    static List<VideoSource> extractFromHtmlSnippet(String html, String pageUrl,
+    public static List<VideoSource> extractFromHtmlSnippet(String html, String pageUrl,
                                                     String titleHint, String userAgent) {
         if (html == null || html.isBlank()) {
             return List.of();
@@ -274,7 +278,7 @@ final class VideoSniffer {
                 .replace("&#39;", "'");
     }
 
-    static boolean isHttpUrl(Uri uri) {
+    public static boolean isHttpUrl(Uri uri) {
         if (uri == null) {
             return false;
         }
@@ -282,7 +286,7 @@ final class VideoSniffer {
         return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
     }
 
-    static boolean isIgnoredResource(Uri uri) {
+    public static boolean isIgnoredResource(Uri uri) {
         String path = uri.getPath();
         if (path == null) {
             return false;
@@ -297,7 +301,7 @@ final class VideoSniffer {
     }
 
     @OptIn(markerClass = UnstableApi.class)
-    static String detectMimeFromUrl(Uri uri) {
+    public static String detectMimeFromUrl(Uri uri) {
         if (uri == null) {
             return null;
         }
@@ -381,7 +385,7 @@ final class VideoSniffer {
     }
 
     @OptIn(markerClass = UnstableApi.class)
-    static String normalizeMime(String raw) {
+    public static String normalizeMime(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
@@ -411,7 +415,7 @@ final class VideoSniffer {
         return null;
     }
 
-    static Map<String, String> collectHeaders(String mediaUrl, Map<String, String> requestHeaders,
+    public static Map<String, String> collectHeaders(String mediaUrl, Map<String, String> requestHeaders,
                                               String pageUrl, String fallbackUserAgent) {
         Map<String, String> headers = new LinkedHashMap<>();
         if (requestHeaders != null) {
@@ -429,6 +433,8 @@ final class VideoSniffer {
                     headers.put("Origin", v);
                 } else if ("Cookie".equalsIgnoreCase(k)) {
                     headers.put("Cookie", v);
+                } else if ("Authorization".equalsIgnoreCase(k)) {
+                    headers.put("Authorization", v);
                 }
             }
         }
@@ -438,22 +444,128 @@ final class VideoSniffer {
         if (!headers.containsKey("User-Agent") && fallbackUserAgent != null && !fallbackUserAgent.isBlank()) {
             headers.put("User-Agent", fallbackUserAgent);
         }
-        if (!headers.containsKey("Cookie")) {
-            try {
-                String cookie = CookieManager.getInstance().getCookie(mediaUrl);
-                if ((cookie == null || cookie.isBlank()) && pageUrl != null && !pageUrl.isBlank()) {
-                    cookie = CookieManager.getInstance().getCookie(pageUrl);
-                }
-                if (cookie != null && !cookie.isBlank()) {
-                    headers.put("Cookie", cookie);
-                }
-            } catch (Exception ignored) {
+        String liveCookie = readLiveCookie(mediaUrl, pageUrl);
+        if (liveCookie != null) {
+            String merged = mergeCookies(headers.get("Cookie"), liveCookie);
+            if (!merged.isBlank()) {
+                headers.put("Cookie", merged);
             }
         }
         return headers;
     }
 
-    static String resolveTitle(String pageTitle, Uri uri) {
+    /**
+     * Merges a saved {@link VideoSource}'s static request headers with live WebView cookies
+     * so playback after an app restart uses up-to-date session/clearance cookies.
+     */
+    public static Map<String, String> resolveLiveHeaders(VideoSource source) {
+        if (source == null || !source.isNetwork()) {
+            return java.util.Collections.emptyMap();
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        String savedCookie = null;
+        for (Map.Entry<String, String> entry : source.headers.entrySet()) {
+            String k = entry.getKey();
+            String v = entry.getValue();
+            if (k == null || v == null || v.isBlank()) {
+                continue;
+            }
+            if ("Cookie".equalsIgnoreCase(k)) {
+                savedCookie = v;
+            } else {
+                headers.put(k, v);
+            }
+        }
+        if (!hasHeaderIgnoreCase(headers, "Referer") && source.pageUrl != null && !source.pageUrl.isBlank()) {
+            headers.put("Referer", source.pageUrl);
+        }
+        if (!hasHeaderIgnoreCase(headers, "User-Agent")) {
+            headers.put("User-Agent", cleanMobileUserAgent(null));
+        }
+        String liveCookie = readLiveCookie(source.uri == null ? null : source.uri.toString(), source.pageUrl);
+        String finalCookie = mergeCookies(savedCookie, liveCookie);
+        if (!finalCookie.isBlank()) {
+            headers.put("Cookie", finalCookie);
+        }
+        return headers;
+    }
+
+    public static void flushCookiesSafely() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean hasHeaderIgnoreCase(Map<String, String> headers, String targetKey) {
+        for (String key : headers.keySet()) {
+            if (targetKey.equalsIgnoreCase(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String readLiveCookie(String mediaUrl, String pageUrl) {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String mediaCookie = (mediaUrl != null && !mediaUrl.isBlank()) ? cm.getCookie(mediaUrl) : null;
+            String pageCookie = (pageUrl != null && !pageUrl.isBlank()) ? cm.getCookie(pageUrl) : null;
+            String combined = mergeCookies(pageCookie, mediaCookie);
+            return combined.isBlank() ? null : combined;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String mergeCookies(String baseCookie, String overrideCookie) {
+        if ((baseCookie == null || baseCookie.isBlank()) && (overrideCookie == null || overrideCookie.isBlank())) {
+            return "";
+        }
+        if (baseCookie == null || baseCookie.isBlank()) {
+            return overrideCookie.trim();
+        }
+        if (overrideCookie == null || overrideCookie.isBlank()) {
+            return baseCookie.trim();
+        }
+        Map<String, String> pairs = new LinkedHashMap<>();
+        putCookiePairs(pairs, baseCookie);
+        putCookiePairs(pairs, overrideCookie);
+        if (pairs.isEmpty()) {
+            return overrideCookie.trim();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> entry : pairs.entrySet()) {
+            if (sb.length() > 0) {
+                sb.append("; ");
+            }
+            sb.append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return sb.toString();
+    }
+
+    private static void putCookiePairs(Map<String, String> target, String cookieHeader) {
+        if (cookieHeader == null || cookieHeader.isBlank()) {
+            return;
+        }
+        String[] parts = cookieHeader.split(";");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int eq = trimmed.indexOf('=');
+            if (eq > 0) {
+                String name = trimmed.substring(0, eq).trim();
+                String value = trimmed.substring(eq + 1).trim();
+                if (!name.isEmpty()) {
+                    target.put(name, value);
+                }
+            }
+        }
+    }
+
+    public static String resolveTitle(String pageTitle, Uri uri) {
         if (pageTitle != null && !pageTitle.isBlank()) {
             String clean = pageTitle.trim();
             if (!clean.equalsIgnoreCase("about:blank")) {
@@ -466,5 +578,30 @@ final class VideoSniffer {
         }
         String host = uri.getHost();
         return (host != null && !host.isBlank()) ? host : "网页视频";
+    }
+
+    public static String extractFirstUrl(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        Matcher matcher = SHARED_URL_PATTERN.matcher(text);
+        if (!matcher.find()) {
+            return null;
+        }
+        String url = matcher.group();
+        while (url.endsWith(".") || url.endsWith(",") || url.endsWith(")") || url.endsWith("]")
+                || url.endsWith("。") || url.endsWith("，") || url.endsWith("；") || url.endsWith(";")) {
+            url = url.substring(0, url.length() - 1);
+        }
+        return url.isBlank() ? null : url;
+    }
+
+    public static String extractTitleFromSharedText(String fullText, String url) {
+        String remainder = fullText.replace(url, "").trim();
+        remainder = remainder.replaceAll("[\\r\\n]+", " ").trim();
+        if (remainder.length() > 80) {
+            remainder = remainder.substring(0, 80).trim();
+        }
+        return remainder.isBlank() ? null : remainder;
     }
 }

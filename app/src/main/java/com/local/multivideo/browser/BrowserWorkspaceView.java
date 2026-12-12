@@ -1,6 +1,6 @@
-package com.local.multivideo;
+package com.local.multivideo.browser;
 
-import static com.local.multivideo.PlayerTheme.*;
+import static com.local.multivideo.core.PlayerTheme.*;
 
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
@@ -11,12 +11,17 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Typeface;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.Patterns;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -48,6 +53,16 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.local.multivideo.R;
+import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.discovery.BackgroundDiscoveryService;
+import com.local.multivideo.discovery.DiscoveryConfigStore;
+import com.local.multivideo.discovery.DiscoveryEngine;
+import com.local.multivideo.discovery.DiscoveryProgressView;
+import com.local.multivideo.discovery.DiscoverySeed;
+import com.local.multivideo.player.PlaylistStore;
+import com.local.multivideo.sniffer.VideoSniffer;
+
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -62,11 +77,16 @@ import java.util.Set;
  * - Real-time 0ms in-process video sniffing (network requests + DOM/iframe/fetch/XHR)
  * - Draggable translucent floating bubble ("透明气泡") + video-only keep/discard overlay card
  */
-final class BrowserWorkspaceView extends LinearLayout {
-    interface Callbacks {
-        void onNavigationStateChanged(boolean canGoBack, boolean canGoForward, boolean onHome);
+public final class BrowserWorkspaceView extends LinearLayout {
+    public interface Callbacks {
+        void onBrowserBarStateChanged(boolean canGoBack, boolean canGoForward, boolean onHome,
+                                      boolean loading, boolean bookmarked, String displayLabel,
+                                      String rawUrl, int tabCount);
         void onVideosKept(int newlyAdded, boolean openPlayerNow);
         void onToggleBottomBarRequested();
+        void onOpenPlayerRequested();
+        void onOpenArchiveRequested();
+        void onOpenDiscoveryRequested();
         void onOpenSettingsRequested(boolean openHistoryDirectly);
         void onShowWebCustomView(View view, WebChromeClient.CustomViewCallback callback);
         void onHideWebCustomView();
@@ -74,13 +94,21 @@ final class BrowserWorkspaceView extends LinearLayout {
 
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private static final int HOME_BG = 0xfffafbfc;
     private static final int TOP_BAR_BG = 0xffffffff;
-    private static final int OMNIBOX_BG = 0xfff3f5f8;
+    private static final int TOP_BAR_BORDER = 0xffeceff4;
+    private static final int TOP_OMNI_BG = 0xfff1f4f8;
+    private static final int TOP_HINT = 0xff8d96a6;
+    private static final int NEGATIVE_BG = 0xfffff0f0;
+    private static final int NEGATIVE_TEXT = 0xffd63b3b;
     private static final int[] SHORTCUT_TINTS = {
             0xffeaf1ff, 0xfffff2e8, 0xffeaf8f0, 0xfff3eeff
     };
     private static final int[] SHORTCUT_TEXT_COLORS = {
             0xff2f6bff, 0xffe67322, 0xff1e9e5a, 0xff7c4dff
+    };
+    private static final int[] TAB_THUMB_COLORS = {
+            0xff1f4068, 0xff40739e, 0xff3a1c71, 0xff134e5e
     };
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -102,6 +130,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         boolean hasLoadedPage = false;
         boolean waitingForNewPageCommit = false;
         boolean loading = false;
+        boolean bubbleVisible = false;
         int progress = 100;
 
         BrowserTab(WebView webView) {
@@ -113,26 +142,31 @@ final class BrowserWorkspaceView extends LinearLayout {
     private final Callbacks callbacks;
     private final BrowserPrefsStore prefs;
     private final PlaylistStore playlistStore;
+    private final DiscoveryConfigStore discoveryConfigStore;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final List<BrowserTab> tabs = new ArrayList<>();
 
-    private LinearLayout topBar;
-    private EditText urlInput;
-    private ImageButton reloadStopBtn;
-    private TextView tabCountBadge;
-    private ImageButton menuBtn;
+    private LinearLayout topAddressBar;
+    private LinearLayout topOmniboxCapsule;
+    private ImageView topOmniboxSearchIcon;
+    private TextView topInsecureTag;
+    private TextView topTabsBox;
+    private EditText topOmniboxInput;
+    private ImageButton topOmniboxReloadBtn;
+    private FrameLayout pageActionsBtnHost;
+    private ImageButton pageActionsBtn;
+    private View pageActionsDot;
     private ProgressBar progressBar;
 
     private FrameLayout contentStage;
     private FrameLayout webContainer;
     private ScrollView homeView;
     private LinearLayout homeBookmarksContainer;
-    private EditText homeSearchInput;
 
     private CaptureBubbleView captureBubble;
     private FrameLayout captureCardHost;
     private FrameLayout tabSheetHost;
-    private PopupWindow menuPopup;
+    private FrameLayout menuSheetHost;
 
     private int activeTabIndex = -1;
     private int safeLeft;
@@ -141,37 +175,167 @@ final class BrowserWorkspaceView extends LinearLayout {
     private boolean bubblePositioned;
     private boolean captureCardVisible;
     private final Set<String> cardSelectedIds = new LinkedHashSet<>();
+    private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
+            snapshot -> mainHandler.post(this::updatePageActionsIndicator);
 
-    BrowserWorkspaceView(Context context, Callbacks callbacks) {
+    public BrowserWorkspaceView(Context context, Callbacks callbacks) {
         super(context);
         this.context = context;
         this.callbacks = callbacks;
         this.prefs = new BrowserPrefsStore(context);
         this.playlistStore = PlaylistStore.get(context);
+        this.discoveryConfigStore = DiscoveryConfigStore.get(context);
         setOrientation(VERTICAL);
-        setBackgroundColor(BACKGROUND);
+        setBackgroundColor(HOME_BG);
 
         buildTopAddressBar();
+        buildTopProgressLine();
         buildContentStage();
         createNewTab(null, true);
     }
 
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
+        updatePageActionsIndicator();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        BackgroundDiscoveryService.removeStatusListener(discoveryStatusListener);
+        super.onDetachedFromWindow();
+    }
+
     // ---- Public API for MainActivity ----
 
-    void updateSafeInsets(int left, int top, int right) {
+    public void updateSafeInsets(int left, int top, int right) {
         safeLeft = left;
         safeTop = top;
         safeRight = right;
-        if (topBar != null) {
-            topBar.setPadding(
-                    safeLeft + dp(context, 10),
-                    safeTop + dp(context, 6),
-                    safeRight + dp(context, 10),
-                    dp(context, 8));
+        if (topAddressBar != null) {
+            topAddressBar.setPadding(safeLeft, safeTop, safeRight, 0);
+        }
+        if (contentStage != null) {
+            contentStage.setPadding(safeLeft, 0, safeRight, 0);
         }
     }
 
-    void goBack() {
+    public boolean clearAddressBarFocusIfNeeded() {
+        if (topOmniboxInput != null && topOmniboxInput.hasFocus()) {
+            clearAddressBarFocus();
+            syncTopAddressBar(activeTab());
+            return true;
+        }
+        return false;
+    }
+
+    private void clearAddressBarFocus() {
+        if (topOmniboxInput != null && topOmniboxInput.hasFocus()) {
+            topOmniboxInput.clearFocus();
+            hideKeyboard(topOmniboxInput);
+        }
+    }
+
+    public void submitInput(String rawInput) {
+        if (rawInput == null || rawInput.isBlank()) {
+            return;
+        }
+        dismissOverlays();
+        BrowserTab tab = activeTab();
+        if (tab == null) {
+            createNewTab(rawInput, true);
+        } else {
+            loadInputInTab(tab, rawInput);
+        }
+    }
+
+    public void reloadOrStop() {
+        BrowserTab tab = activeTab();
+        if (tab == null || tab.showingHome) {
+            return;
+        }
+        if (tab.loading) {
+            tab.webView.stopLoading();
+            tab.loading = false;
+            tab.progress = 100;
+            tab.waitingForNewPageCommit = false;
+            syncActiveTabUi();
+        } else {
+            tab.webView.reload();
+        }
+    }
+
+    public void toggleCurrentPageBookmark() {
+        BrowserTab tab = activeTab();
+        if (tab == null || tab.showingHome || tab.url == null || tab.url.isBlank()) {
+            return;
+        }
+        if (prefs.isBookmarked(tab.url)) {
+            prefs.removeBookmark(tab.url);
+            Toast.makeText(context, R.string.browser_bookmark_removed, Toast.LENGTH_SHORT).show();
+        } else {
+            prefs.addBookmark(tab.title, tab.url);
+            Toast.makeText(context, R.string.browser_bookmark_added, Toast.LENGTH_SHORT).show();
+        }
+        refreshHomeBookmarks();
+        syncActiveTabUi();
+    }
+
+    public void toggleTabSheet() {
+        if (tabSheetHost != null && tabSheetHost.getVisibility() == VISIBLE) {
+            hideTabSheet();
+        } else {
+            hideMenuSheet();
+            showTabSheet();
+        }
+    }
+
+    public void toggleQuickMenu() {
+        if (menuSheetHost != null && menuSheetHost.getVisibility() == VISIBLE) {
+            hideMenuSheet();
+        } else {
+            hideTabSheet();
+            showMenuSheet();
+        }
+    }
+
+    public void dismissOverlays() {
+        hideMenuSheet();
+        hideTabSheet();
+        hideCaptureCard();
+    }
+
+    public void refreshHomeShortcuts() {
+        refreshHomeBookmarks();
+    }
+
+    public String getActiveTabRawUrl() {
+        BrowserTab tab = activeTab();
+        return (tab == null || tab.showingHome) ? "" : tab.url;
+    }
+
+    public String getActiveTabDisplayLabel() {
+        BrowserTab tab = activeTab();
+        if (tab == null || tab.showingHome) {
+            return "";
+        }
+        if (tab.title != null && !tab.title.isBlank() && !tab.title.equalsIgnoreCase("about:blank")) {
+            return tab.title;
+        }
+        return formatDisplayHost(tab.url);
+    }
+
+    public boolean isActiveTabOnHome() {
+        BrowserTab tab = activeTab();
+        return tab == null || tab.showingHome;
+    }
+
+    public int getTabCount() {
+        return Math.max(1, tabs.size());
+    }
+
+    public void goBack() {
         BrowserTab tab = activeTab();
         if (tab == null) {
             return;
@@ -186,7 +350,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         }
     }
 
-    void goForward() {
+    public void goForward() {
         BrowserTab tab = activeTab();
         if (tab == null) {
             return;
@@ -201,7 +365,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         }
     }
 
-    void goHome() {
+    public void goHome() {
         BrowserTab current = activeTab();
         if (current != null && current.showingHome) {
             hideCaptureCard();
@@ -218,7 +382,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         createNewTab(null, true);
     }
 
-    void onExternalPrefsChanged(boolean reloadUa) {
+    public void onExternalPrefsChanged(boolean reloadUa) {
         refreshHomeBookmarks();
         if (reloadUa) {
             for (BrowserTab t : tabs) {
@@ -241,7 +405,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         return -1;
     }
 
-    void openUrl(String url) {
+    public void openUrl(String url) {
         BrowserTab tab = activeTab();
         if (tab == null) {
             createNewTab(url, true);
@@ -250,9 +414,9 @@ final class BrowserWorkspaceView extends LinearLayout {
         }
     }
 
-    boolean handleBackPressed() {
-        if (menuPopup != null && menuPopup.isShowing()) {
-            menuPopup.dismiss();
+    public boolean handleBackPressed() {
+        if (menuSheetHost != null && menuSheetHost.getVisibility() == VISIBLE) {
+            hideMenuSheet();
             return true;
         }
         if (tabSheetHost != null && tabSheetHost.getVisibility() == VISIBLE) {
@@ -261,12 +425,6 @@ final class BrowserWorkspaceView extends LinearLayout {
         }
         if (captureCardVisible) {
             hideCaptureCard();
-            return true;
-        }
-        if (urlInput != null && urlInput.hasFocus()) {
-            urlInput.clearFocus();
-            hideKeyboard(urlInput);
-            syncOmniboxText();
             return true;
         }
         BrowserTab tab = activeTab();
@@ -281,25 +439,25 @@ final class BrowserWorkspaceView extends LinearLayout {
         return false;
     }
 
-    void onHostResume() {
+    public void onHostResume() {
+        refreshHomeBookmarks();
         BrowserTab tab = activeTab();
         if (tab != null && !tab.showingHome) {
             tab.webView.onResume();
         }
     }
 
-    void onHostPause() {
+    public void onHostPause() {
         BrowserTab tab = activeTab();
         if (tab != null) {
             tab.webView.onPause();
         }
+        VideoSniffer.flushCookiesSafely();
     }
 
-    void destroyAll() {
-        if (menuPopup != null) {
-            menuPopup.dismiss();
-            menuPopup = null;
-        }
+    public void destroyAll() {
+        VideoSniffer.flushCookiesSafely();
+        hideMenuSheet();
         for (BrowserTab tab : tabs) {
             try {
                 tab.webView.stopLoading();
@@ -312,127 +470,229 @@ final class BrowserWorkspaceView extends LinearLayout {
         activeTabIndex = -1;
     }
 
-    // ---- Top Chrome-Style Address Bar (Zero Black Bar!) ----
+    // ---- Top Address Bar + Page Action Menu Trigger (≡) ----
 
     private void buildTopAddressBar() {
-        topBar = column(context);
-        topBar.setBackgroundColor(TOP_BAR_BG);
-        topBar.setElevation(dp(context, 1));
-        topBar.setPadding(dp(context, 12), dp(context, 6), dp(context, 10), dp(context, 8));
+        topAddressBar = column(context);
+        topAddressBar.setBackgroundColor(TOP_BAR_BG);
+        topAddressBar.setElevation(dp(context, 1));
 
-        LinearLayout barRow = row(context);
+        LinearLayout inner = row(context);
+        inner.setGravity(Gravity.CENTER_VERTICAL);
+        inner.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
 
-        // Quark-style soft gray flat omnibox pill
-        LinearLayout omnibox = row(context);
-        omnibox.setBackground(shape(context, OMNIBOX_BG, 22, 0));
-        omnibox.setPadding(dp(context, 12), 0, dp(context, 4), 0);
+        topOmniboxCapsule = row(context);
+        topOmniboxCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        topOmniboxCapsule.setBackground(shape(context, TOP_OMNI_BG, 20, 0));
+        topOmniboxCapsule.setPadding(dp(context, 12), 0, dp(context, 6), 0);
 
-        ImageButton globeIcon = iconButton(context, Symbol.GLOBE, SECONDARY);
-        globeIcon.setClickable(false);
-        globeIcon.setFocusable(false);
-        omnibox.addView(globeIcon, new LinearLayout.LayoutParams(dp(context, 22), dp(context, 22)));
+        topOmniboxSearchIcon = new ImageView(context);
+        topOmniboxSearchIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        topOmniboxSearchIcon.setImageDrawable(new ControlIcon(context, Symbol.SEARCH, TOP_HINT, 16));
+        topOmniboxSearchIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams sIcoLp = new LinearLayout.LayoutParams(dp(context, 16), dp(context, 16));
+        sIcoLp.setMarginEnd(dp(context, 7));
+        topOmniboxCapsule.addView(topOmniboxSearchIcon, sIcoLp);
 
-        urlInput = new EditText(context);
-        urlInput.setHint(R.string.browser_omnibox_hint);
-        urlInput.setHintTextColor(0xff9aa1ae);
-        urlInput.setTextColor(FOREGROUND);
-        urlInput.setTextSize(14);
-        urlInput.setSingleLine(true);
-        urlInput.setBackground(null);
-        urlInput.setPadding(dp(context, 8), 0, dp(context, 6), 0);
-        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
-        urlInput.setSelectAllOnFocus(true);
-        urlInput.setOnFocusChangeListener((v, hasFocus) -> {
+        topInsecureTag = text(context, 10, NEGATIVE_TEXT);
+        topInsecureTag.setText(R.string.browser_insecure);
+        topInsecureTag.setVisibility(GONE);
+        LinearLayout.LayoutParams insecureLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        insecureLp.setMarginEnd(dp(context, 6));
+        topOmniboxCapsule.addView(topInsecureTag, insecureLp);
+
+        topOmniboxInput = new EditText(context);
+        topOmniboxInput.setHint(R.string.browser_omnibox_hint);
+        topOmniboxInput.setHintTextColor(TOP_HINT);
+        topOmniboxInput.setTextColor(FOREGROUND);
+        topOmniboxInput.setTextSize(13.5f);
+        topOmniboxInput.setSingleLine(true);
+        topOmniboxInput.setBackground(null);
+        topOmniboxInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        topOmniboxInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        topOmniboxInput.setSelectAllOnFocus(true);
+        topOmniboxInput.setOnFocusChangeListener((v, hasFocus) -> {
             BrowserTab tab = activeTab();
             if (hasFocus) {
+                hideMenuSheet();
+                hideTabSheet();
                 if (tab != null && !tab.showingHome && !tab.url.isBlank()) {
-                    urlInput.setText(tab.url);
-                    urlInput.selectAll();
+                    topOmniboxInput.setText(tab.url);
+                    topOmniboxInput.selectAll();
                 } else {
-                    urlInput.setText("");
+                    topOmniboxInput.setText("");
+                }
+                if (topOmniboxReloadBtn != null) {
+                    topOmniboxReloadBtn.setVisibility(GONE);
                 }
             } else {
-                syncOmniboxText();
+                syncTopAddressBar(tab);
             }
         });
-        urlInput.setOnEditorActionListener((v, actionId, event) -> {
+        topOmniboxInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_GO
                     || actionId == EditorInfo.IME_ACTION_SEARCH
                     || actionId == EditorInfo.IME_ACTION_DONE
                     || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                     && event.getAction() == KeyEvent.ACTION_DOWN)) {
-                String query = urlInput.getText().toString().trim();
-                urlInput.clearFocus();
-                hideKeyboard(urlInput);
+                String query = topOmniboxInput.getText().toString().trim();
+                clearAddressBarFocus();
                 if (!query.isEmpty()) {
-                    BrowserTab tab = activeTab();
-                    if (tab != null) {
-                        loadInputInTab(tab, query);
-                    }
+                    submitInput(query);
+                } else {
+                    syncTopAddressBar(activeTab());
                 }
                 return true;
             }
             return false;
         });
-        omnibox.addView(urlInput, new LinearLayout.LayoutParams(0, MATCH, 1f));
+        topOmniboxCapsule.addView(topOmniboxInput, new LinearLayout.LayoutParams(0, MATCH, 1f));
 
-        reloadStopBtn = iconButton(context, Symbol.RETRY, SECONDARY);
-        reloadStopBtn.setContentDescription(context.getString(R.string.browser_reload));
-        reloadStopBtn.setOnClickListener(v -> {
-            BrowserTab tab = activeTab();
-            if (tab == null || tab.showingHome) {
-                return;
-            }
-            if (tab.loading) {
-                tab.webView.stopLoading();
-                tab.loading = false;
-                tab.progress = 100;
-                if (tab.waitingForNewPageCommit) {
-                    tab.waitingForNewPageCommit = false;
-                }
-                syncActiveTabUi();
-            } else {
-                tab.webView.reload();
-            }
+        topOmniboxReloadBtn = iconButton(context, Symbol.RETRY, TOP_HINT);
+        topOmniboxReloadBtn.setContentDescription(context.getString(R.string.browser_reload));
+        topOmniboxReloadBtn.setVisibility(GONE);
+        topOmniboxReloadBtn.setOnClickListener(v -> reloadOrStop());
+        topOmniboxCapsule.addView(topOmniboxReloadBtn, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 30)));
+
+        inner.addView(topOmniboxCapsule, new LinearLayout.LayoutParams(0, dp(context, 40), 1f));
+
+        // Tab count button — always visible beside the address capsule
+        FrameLayout tabsBtn = new FrameLayout(context);
+        tabsBtn.setClickable(true);
+        tabsBtn.setFocusable(true);
+        tabsBtn.setContentDescription(context.getString(R.string.browser_tabs));
+        tabsBtn.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18000000), null,
+                shape(context, 0xffffffff, 12, 0)));
+        tabsBtn.setOnClickListener(v -> {
+            clearAddressBarFocus();
+            toggleTabSheet();
         });
-        omnibox.addView(reloadStopBtn, new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34)));
+        topTabsBox = text(context, 11, FOREGROUND);
+        topTabsBox.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        topTabsBox.setGravity(Gravity.CENTER);
+        topTabsBox.setBackground(borderStroke(context, 6, FOREGROUND, 2));
+        topTabsBox.setText("1");
+        tabsBtn.addView(topTabsBox, new FrameLayout.LayoutParams(dp(context, 22), dp(context, 22), Gravity.CENTER));
+        LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40));
+        tabsLp.setMarginStart(dp(context, 6));
+        inner.addView(tabsBtn, tabsLp);
 
-        barRow.addView(omnibox, new LinearLayout.LayoutParams(0, dp(context, 40), 1f));
+        // Three-bar (≡) menu button — always visible
+        pageActionsBtnHost = new FrameLayout(context);
+        pageActionsBtn = iconButton(context, Symbol.SHOW_BAR, FOREGROUND);
+        pageActionsBtn.setContentDescription(context.getString(R.string.browser_page_actions_desc));
+        pageActionsBtn.setOnClickListener(v -> {
+            clearAddressBarFocus();
+            toggleQuickMenu();
+        });
+        pageActionsBtnHost.addView(pageActionsBtn, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        // Tab count square button [N]
-        tabCountBadge = text(context, 12, FOREGROUND);
-        tabCountBadge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        tabCountBadge.setGravity(Gravity.CENTER);
-        tabCountBadge.setBackground(borderStroke(context, 7, FOREGROUND, 1));
-        tabCountBadge.setText("1");
-        tabCountBadge.setContentDescription(context.getString(R.string.browser_tabs));
-        tabCountBadge.setOnClickListener(v -> showTabSheet());
-        LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(dp(context, 28), dp(context, 28));
-        tabLp.setMarginStart(dp(context, 10));
-        barRow.addView(tabCountBadge, tabLp);
+        pageActionsDot = new View(context);
+        pageActionsDot.setBackground(shape(context, ACCENT, 4, TOP_BAR_BG));
+        pageActionsDot.setVisibility(GONE);
+        FrameLayout.LayoutParams dotLp = new FrameLayout.LayoutParams(dp(context, 8), dp(context, 8), Gravity.TOP | Gravity.END);
+        dotLp.topMargin = dp(context, 7);
+        dotLp.setMarginEnd(dp(context, 6));
+        pageActionsBtnHost.addView(pageActionsDot, dotLp);
 
-        // Overflow menu button ⋮
-        menuBtn = iconButton(context, Symbol.MORE, FOREGROUND);
-        menuBtn.setContentDescription(context.getString(R.string.browser_menu));
-        menuBtn.setOnClickListener(this::showBrowserMenu);
-        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
-        menuLp.setMarginStart(dp(context, 4));
-        barRow.addView(menuBtn, menuLp);
+        LinearLayout.LayoutParams menuLp = new LinearLayout.LayoutParams(dp(context, 40), dp(context, 40));
+        menuLp.setMarginStart(dp(context, 6));
+        inner.addView(pageActionsBtnHost, menuLp);
 
-        topBar.addView(barRow, new LinearLayout.LayoutParams(MATCH, WRAP));
-        addView(topBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+        topAddressBar.addView(inner, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        View hairline = divider(context);
-        addView(hairline, new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+        View border = divider(context);
+        border.setBackgroundColor(TOP_BAR_BORDER);
+        topAddressBar.addView(border, new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
 
-        // Slim 2dp Quark-blue progress hairline directly beneath top bar
+        addView(topAddressBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    private void syncTopAddressBar(BrowserTab tab) {
+        if (topOmniboxInput == null) {
+            return;
+        }
+        boolean focused = topOmniboxInput.hasFocus();
+        boolean onPage = tab != null && !tab.showingHome && !tab.url.isBlank();
+        if (!focused) {
+            topOmniboxInput.setText(onPage ? buildOmniboxLabel(tab.url) : "");
+        }
+        boolean secure = onPage && tab.url.startsWith("https://");
+        if (topOmniboxSearchIcon != null) {
+            topOmniboxSearchIcon.setImageDrawable(new ControlIcon(
+                    context, onPage ? Symbol.LOCK : Symbol.SEARCH, TOP_HINT, 16));
+        }
+        if (topInsecureTag != null) {
+            topInsecureTag.setVisibility(onPage && !secure ? VISIBLE : GONE);
+        }
+        if (topOmniboxReloadBtn != null) {
+            boolean showReload = onPage && !focused;
+            topOmniboxReloadBtn.setVisibility(showReload ? VISIBLE : GONE);
+            if (showReload) {
+                boolean isLoading = tab.loading && tab.progress < 100;
+                topOmniboxReloadBtn.setImageDrawable(new ControlIcon(
+                        context, isLoading ? Symbol.CLOSE : Symbol.RETRY, TOP_HINT, 16));
+            }
+        }
+        if (topTabsBox != null) {
+            topTabsBox.setText(String.valueOf(Math.max(1, tabs.size())));
+        }
+        updatePageActionsIndicator();
+    }
+
+    /** Address-bar label: bold host followed by the grey path (+ query), truncated for long URLs. */
+    private CharSequence buildOmniboxLabel(String url) {
+        String host = formatDisplayHost(url);
+        String rest = "";
+        try {
+            Uri uri = Uri.parse(url);
+            String path = uri.getPath() == null ? "" : uri.getPath();
+            String query = uri.getQuery();
+            if (query != null && !query.isEmpty()) {
+                path = path + "?" + query;
+            }
+            rest = path;
+        } catch (Exception ignored) {
+        }
+        if ("/".equals(rest)) {
+            rest = "";
+        }
+        if (rest.length() > 40) {
+            rest = rest.substring(0, 40) + "…";
+        }
+        SpannableString label = new SpannableString(host + rest);
+        label.setSpan(new StyleSpan(Typeface.BOLD), 0, host.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        if (!rest.isEmpty()) {
+            label.setSpan(new ForegroundColorSpan(TOP_HINT), host.length(), label.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return label;
+    }
+
+    private void updatePageActionsIndicator() {
+        if (pageActionsDot == null || pageActionsBtn == null) {
+            return;
+        }
+        BrowserTab tab = activeTab();
+        boolean onPage = tab != null && !tab.showingHome;
+        boolean crawlRunning = BackgroundDiscoveryService.isRunning();
+        boolean bubbleActive = onPage && tab.bubbleVisible;
+        boolean hasPassiveHits = onPage && !tab.detectedVideos.isEmpty();
+        boolean highlight = crawlRunning || bubbleActive;
+        pageActionsBtn.setImageDrawable(new ControlIcon(
+                context, Symbol.SHOW_BAR, highlight ? ACCENT : FOREGROUND, 20));
+        pageActionsDot.setVisibility((crawlRunning || bubbleActive || hasPassiveHits) ? VISIBLE : GONE);
+    }
+
+    // ---- Slim Top Loading Progress Hairline ----
+
+    private void buildTopProgressLine() {
         progressBar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
         progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(0x00000000));
         progressBar.setVisibility(GONE);
-        addView(progressBar, new LinearLayout.LayoutParams(MATCH, dp(context, 2)));
+        addView(progressBar, new LinearLayout.LayoutParams(MATCH, dp(context, 3)));
     }
 
     // ---- Main Content Stage + Home Screen + Transparent Floating Bubble ----
@@ -473,37 +733,44 @@ final class BrowserWorkspaceView extends LinearLayout {
         captureCardHost.setVisibility(GONE);
         contentStage.addView(captureCardHost, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        // Tab switcher sheet host
+        // Tab switcher sheet host (bottom-anchored for one-hand reach)
         tabSheetHost = new FrameLayout(context);
         tabSheetHost.setBackgroundColor(0x4d000000);
         tabSheetHost.setVisibility(GONE);
         tabSheetHost.setOnClickListener(v -> hideTabSheet());
         contentStage.addView(tabSheetHost, new FrameLayout.LayoutParams(MATCH, MATCH));
 
+        // Quick menu sheet host (bottom-anchored for one-hand reach)
+        menuSheetHost = new FrameLayout(context);
+        menuSheetHost.setBackgroundColor(0x4d000000);
+        menuSheetHost.setVisibility(GONE);
+        menuSheetHost.setOnClickListener(v -> hideMenuSheet());
+        contentStage.addView(menuSheetHost, new FrameLayout.LayoutParams(MATCH, MATCH));
+
         addView(contentStage, new LinearLayout.LayoutParams(MATCH, 0, 1f));
     }
 
     private ScrollView buildHomeView() {
         ScrollView scroll = new ScrollView(context);
-        scroll.setBackgroundColor(BACKGROUND);
+        scroll.setBackgroundColor(HOME_BG);
         scroll.setFillViewport(true);
 
         LinearLayout inner = column(context);
         inner.setGravity(Gravity.CENTER_HORIZONTAL);
-        inner.setPadding(dp(context, 24), dp(context, 72), dp(context, 24), dp(context, 36));
+        inner.setPadding(dp(context, 22), dp(context, 48), dp(context, 22), dp(context, 32));
 
-        // Duoniao minimalist brand mark (transparent Van Gogh artwork + title)
+        // Clean minimalist Duoniao brand mark
         LinearLayout brandRow = row(context);
         brandRow.setGravity(Gravity.CENTER);
         ImageView brandLogo = new ImageView(context);
         brandLogo.setImageResource(R.drawable.ic_duoniao_logo);
         brandLogo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         brandLogo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(context, 42), dp(context, 42));
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(context, 44), dp(context, 44));
         logoLp.setMarginEnd(dp(context, 10));
         brandRow.addView(brandLogo, logoLp);
 
-        TextView title = text(context, 26, FOREGROUND);
+        TextView title = text(context, 28, FOREGROUND);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setText(R.string.browser_home_title);
         brandRow.addView(title, new LinearLayout.LayoutParams(WRAP, WRAP));
@@ -516,66 +783,10 @@ final class BrowserWorkspaceView extends LinearLayout {
         subLp.topMargin = dp(context, 8);
         inner.addView(subtitle, subLp);
 
-        // Signature Quark pure-white elevated search capsule
-        LinearLayout searchBox = row(context);
-        searchBox.setBackground(shape(context, PANEL, 26, 0xffdde3ee));
-        searchBox.setElevation(dp(context, 3));
-        searchBox.setPadding(dp(context, 18), dp(context, 5), dp(context, 6), dp(context, 5));
-        homeSearchInput = new EditText(context);
-        homeSearchInput.setHint(R.string.browser_omnibox_hint);
-        homeSearchInput.setHintTextColor(0xff9aa1ae);
-        homeSearchInput.setTextColor(FOREGROUND);
-        homeSearchInput.setTextSize(15);
-        homeSearchInput.setSingleLine(true);
-        homeSearchInput.setBackground(null);
-        homeSearchInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        homeSearchInput.setImeOptions(EditorInfo.IME_ACTION_GO);
-        homeSearchInput.setOnEditorActionListener((v, actionId, event) -> {
-            if (actionId == EditorInfo.IME_ACTION_GO
-                    || actionId == EditorInfo.IME_ACTION_SEARCH
-                    || actionId == EditorInfo.IME_ACTION_DONE
-                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
-                    && event.getAction() == KeyEvent.ACTION_DOWN)) {
-                String q = homeSearchInput.getText().toString().trim();
-                homeSearchInput.setText("");
-                homeSearchInput.clearFocus();
-                hideKeyboard(homeSearchInput);
-                if (!q.isEmpty()) {
-                    BrowserTab tab = activeTab();
-                    if (tab != null) {
-                        loadInputInTab(tab, q);
-                    }
-                }
-                return true;
-            }
-            return false;
-        });
-        searchBox.addView(homeSearchInput, new LinearLayout.LayoutParams(0, dp(context, 42), 1f));
-
-        Button goBtn = button(context, R.string.browser_go, true);
-        goBtn.setPadding(dp(context, 16), 0, dp(context, 16), 0);
-        goBtn.setOnClickListener(v -> {
-            String q = homeSearchInput.getText().toString().trim();
-            homeSearchInput.setText("");
-            homeSearchInput.clearFocus();
-            hideKeyboard(homeSearchInput);
-            if (!q.isEmpty()) {
-                BrowserTab tab = activeTab();
-                if (tab != null) {
-                    loadInputInTab(tab, q);
-                }
-            }
-        });
-        searchBox.addView(goBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 36)));
-
-        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        searchLp.topMargin = dp(context, 28);
-        inner.addView(searchBox, searchLp);
-
-        // Quick bookmarks 4-column Quark icon grid
+        // Unified 4-column squircle icon grid (App quick entries + User bookmarks)
         homeBookmarksContainer = column(context);
         LinearLayout.LayoutParams bmGridLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        bmGridLp.topMargin = dp(context, 30);
+        bmGridLp.topMargin = dp(context, 44);
         inner.addView(homeBookmarksContainer, bmGridLp);
 
         scroll.addView(inner, new FrameLayout.LayoutParams(MATCH, WRAP));
@@ -588,34 +799,80 @@ final class BrowserWorkspaceView extends LinearLayout {
             return;
         }
         homeBookmarksContainer.removeAllViews();
+
+        List<View> tiles = new ArrayList<>();
+        int playlistCount = playlistStore == null ? 0 : playlistStore.size();
+        tiles.add(buildActionTile(Symbol.VIDEO_SCREEN, 0xffeaf1ff, ACCENT,
+                "多路播放", playlistCount > 0 ? String.valueOf(playlistCount) : null,
+                callbacks::onOpenPlayerRequested));
+        tiles.add(buildActionTile(Symbol.FOLDER, 0xfffff3e6, 0xffe67322,
+                context.getString(R.string.archive_title), null,
+                callbacks::onOpenArchiveRequested));
+
         List<BrowserPrefsStore.Bookmark> bookmarks = prefs.getBookmarks();
-        if (bookmarks.isEmpty()) {
-            TextView empty = text(context, 12, SECONDARY);
-            empty.setGravity(Gravity.CENTER);
-            empty.setText(R.string.browser_bookmarks_empty);
-            homeBookmarksContainer.addView(empty, new LinearLayout.LayoutParams(MATCH, WRAP));
-            return;
+        for (int i = 0; i < bookmarks.size(); i++) {
+            tiles.add(buildBookmarkTile(bookmarks.get(i), i));
         }
-        // Quark-style clean 4-column squircle icon grid
+
         int cols = 4;
-        for (int i = 0; i < bookmarks.size(); i += cols) {
+        for (int i = 0; i < tiles.size(); i += cols) {
             LinearLayout rowLayout = row(context);
             rowLayout.setGravity(Gravity.TOP);
             for (int c = 0; c < cols; c++) {
                 int idx = i + c;
-                if (idx < bookmarks.size()) {
-                    rowLayout.addView(buildBookmarkTile(bookmarks.get(idx), idx),
-                            new LinearLayout.LayoutParams(0, WRAP, 1f));
+                if (idx < tiles.size()) {
+                    rowLayout.addView(tiles.get(idx), new LinearLayout.LayoutParams(0, WRAP, 1f));
                 } else {
                     rowLayout.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 1f));
                 }
             }
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(MATCH, WRAP);
             if (i > 0) {
-                rowLp.topMargin = dp(context, 18);
+                rowLp.topMargin = dp(context, 20);
             }
             homeBookmarksContainer.addView(rowLayout, rowLp);
         }
+    }
+
+    private View buildActionTile(Symbol symbol, int tintBg, int tintFg, String labelText,
+                                 String badgeText, Runnable onClick) {
+        LinearLayout tile = column(context);
+        tile.setGravity(Gravity.CENTER_HORIZONTAL);
+        tile.setPadding(dp(context, 4), dp(context, 4), dp(context, 4), dp(context, 4));
+
+        FrameLayout iconHost = new FrameLayout(context);
+        iconHost.setClipChildren(false);
+        FrameLayout iconBox = new FrameLayout(context);
+        iconBox.setBackground(shape(context, tintBg, 16, 0));
+        ImageView iv = new ImageView(context);
+        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        iv.setImageDrawable(new ControlIcon(context, symbol, tintFg, 22));
+        iconBox.addView(iv, new FrameLayout.LayoutParams(dp(context, 22), dp(context, 22), Gravity.CENTER));
+        iconHost.addView(iconBox, new FrameLayout.LayoutParams(dp(context, 48), dp(context, 48), Gravity.CENTER));
+
+        if (badgeText != null && !badgeText.isEmpty()) {
+            TextView badge = text(context, 10, ON_ACCENT);
+            badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            badge.setGravity(Gravity.CENTER);
+            badge.setText(badgeText);
+            badge.setPadding(dp(context, 5), 0, dp(context, 5), 0);
+            badge.setBackground(shape(context, ACCENT, 9, HOME_BG));
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(WRAP, dp(context, 18), Gravity.TOP | Gravity.END);
+            iconHost.addView(badge, bLp);
+        }
+        tile.addView(iconHost, new LinearLayout.LayoutParams(dp(context, 54), dp(context, 52)));
+
+        TextView label = text(context, 11, FOREGROUND);
+        label.setSingleLine();
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        label.setGravity(Gravity.CENTER);
+        label.setText(labelText);
+        LinearLayout.LayoutParams lblLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lblLp.topMargin = dp(context, 5);
+        tile.addView(label, lblLp);
+
+        tile.setOnClickListener(v -> onClick.run());
+        return tile;
     }
 
     private View buildBookmarkTile(BrowserPrefsStore.Bookmark bm, int index) {
@@ -677,7 +934,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         if (switchTo || activeTabIndex < 0) {
             selectTab(tabs.size() - 1);
         } else {
-            updateTabCountBadge();
+            syncActiveTabUi();
         }
         if (initialUrl != null && !initialUrl.isBlank()) {
             loadInputInTab(tab, initialUrl);
@@ -735,10 +992,12 @@ final class BrowserWorkspaceView extends LinearLayout {
         tab.showingHome = true;
         tab.waitingForNewPageCommit = false;
         tab.loading = false;
+        tab.bubbleVisible = false;
         tab.progress = 100;
         tab.detectedVideos.clear();
         tab.webView.stopLoading();
         tab.webView.onPause();
+        hideMenuSheet();
         hideCaptureCard();
         refreshHomeBookmarks();
         syncActiveTabUi();
@@ -933,7 +1192,7 @@ final class BrowserWorkspaceView extends LinearLayout {
                         prefs.recordHistory(title, tab.url);
                     }
                     if (tab == activeTab()) {
-                        syncOmniboxText();
+                        syncActiveTabUi();
                     }
                 }
             }
@@ -1039,33 +1298,24 @@ final class BrowserWorkspaceView extends LinearLayout {
         homeView.setVisibility(tab.showingHome ? VISIBLE : GONE);
         webContainer.setVisibility(tab.showingHome ? GONE : VISIBLE);
         tab.webView.setVisibility((!tab.showingHome && tab.waitingForNewPageCommit) ? INVISIBLE : VISIBLE);
-        captureBubble.setVisibility(tab.showingHome ? GONE : VISIBLE);
+        captureBubble.setVisibility((!tab.showingHome && tab.bubbleVisible) ? VISIBLE : GONE);
 
-        syncOmniboxText();
+        syncTopAddressBar(tab);
         updateProgressAndReload(tab);
-        updateTabCountBadge();
         updateCaptureBubbleState();
 
         boolean canBack = !tab.showingHome;
         boolean canFwd = (!tab.showingHome && tab.webView.canGoForward())
                 || (tab.showingHome && !tab.url.isBlank());
-        callbacks.onNavigationStateChanged(canBack, canFwd, tab.showingHome);
-    }
-
-    private void syncOmniboxText() {
-        if (urlInput == null || urlInput.hasFocus()) {
-            return;
-        }
-        BrowserTab tab = activeTab();
-        if (tab == null || tab.showingHome) {
-            urlInput.setText("");
-            return;
-        }
-        if (tab.title != null && !tab.title.isBlank() && !tab.title.equalsIgnoreCase("about:blank")) {
-            urlInput.setText(tab.title);
-        } else {
-            urlInput.setText(formatDisplayHost(tab.url));
-        }
+        String displayLabel = tab.showingHome
+                ? ""
+                : ((tab.title != null && !tab.title.isBlank() && !tab.title.equalsIgnoreCase("about:blank"))
+                ? tab.title : formatDisplayHost(tab.url));
+        boolean bookmarked = !tab.showingHome && tab.url != null && !tab.url.isBlank()
+                && prefs.isBookmarked(tab.url);
+        callbacks.onBrowserBarStateChanged(
+                canBack, canFwd, tab.showingHome, tab.loading && tab.progress < 100,
+                bookmarked, displayLabel, tab.showingHome ? "" : tab.url, Math.max(1, tabs.size()));
     }
 
     private static String formatDisplayHost(String url) {
@@ -1085,17 +1335,14 @@ final class BrowserWorkspaceView extends LinearLayout {
     private void updateProgressAndReload(BrowserTab tab) {
         if (tab.showingHome || !tab.loading || tab.progress >= 100) {
             progressBar.setVisibility(GONE);
-            reloadStopBtn.setImageDrawable(new ControlIcon(context, Symbol.RETRY, SECONDARY));
         } else {
             progressBar.setVisibility(VISIBLE);
-            progressBar.setProgress(Math.max(8, tab.progress));
-            reloadStopBtn.setImageDrawable(new ControlIcon(context, Symbol.CLOSE, SECONDARY));
+            progressBar.setProgress(Math.max(8, tab.progress), true);
         }
-    }
-
-    private void updateTabCountBadge() {
-        if (tabCountBadge != null) {
-            tabCountBadge.setText(String.valueOf(Math.max(1, tabs.size())));
+        if (topOmniboxReloadBtn != null && !tab.showingHome && topOmniboxInput != null && !topOmniboxInput.hasFocus()) {
+            boolean isLoading = tab.loading && tab.progress < 100;
+            topOmniboxReloadBtn.setImageDrawable(new ControlIcon(
+                    context, isLoading ? Symbol.CLOSE : Symbol.RETRY, TOP_HINT, 16));
         }
     }
 
@@ -1103,6 +1350,7 @@ final class BrowserWorkspaceView extends LinearLayout {
         BrowserTab tab = activeTab();
         int count = (tab == null || tab.showingHome) ? 0 : tab.detectedVideos.size();
         captureBubble.setDetectedCount(count);
+        updatePageActionsIndicator();
     }
 
     // ---- Transparent Capture Bubble Touch & Video Keep/Discard Card ----
@@ -1465,129 +1713,504 @@ final class BrowserWorkspaceView extends LinearLayout {
         sheet.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         ScrollView scroll = new ScrollView(context);
-        LinearLayout list = column(context);
-        for (int i = 0; i < tabs.size(); i++) {
-            final int idx = i;
-            BrowserTab t = tabs.get(i);
-            boolean current = i == activeTabIndex;
-
-            LinearLayout row = row(context);
-            row.setPadding(dp(context, 12), dp(context, 10), dp(context, 8), dp(context, 10));
-            row.setBackground(shape(context, current ? ACCENT_SOFT : SURFACE_SUBTLE, 14, current ? ACCENT : 0));
-
-            LinearLayout info = column(context);
-            TextView tabTitle = text(context, 13, FOREGROUND);
-            tabTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            tabTitle.setSingleLine();
-            tabTitle.setEllipsize(TextUtils.TruncateAt.END);
-            tabTitle.setText(t.showingHome
-                    ? context.getString(R.string.browser_new_tab)
-                    : (t.title.isBlank() ? formatDisplayHost(t.url) : t.title));
-            info.addView(tabTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
-
-            if (!t.showingHome && !t.url.isBlank()) {
-                TextView sub = text(context, 11, SECONDARY);
-                sub.setSingleLine();
-                sub.setEllipsize(TextUtils.TruncateAt.END);
-                String videoTag = t.detectedVideos.isEmpty()
-                        ? ""
-                        : " · " + context.getString(R.string.browser_tab_videos_badge, t.detectedVideos.size());
-                sub.setText(formatDisplayHost(t.url) + videoTag);
-                info.addView(sub, new LinearLayout.LayoutParams(MATCH, WRAP));
-            }
-            row.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1f));
-
-            ImageButton close = iconButton(context, Symbol.CLOSE, SECONDARY);
-            close.setOnClickListener(v -> {
-                closeTab(idx);
-                if (tabSheetHost.getVisibility() == VISIBLE) {
-                    showTabSheet();
+        LinearLayout grid = column(context);
+        final int cols = 2;
+        for (int i = 0; i < tabs.size(); i += cols) {
+            LinearLayout rowLayout = row(context);
+            rowLayout.setGravity(Gravity.TOP);
+            for (int c = 0; c < cols; c++) {
+                int idx = i + c;
+                LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                if (c > 0) {
+                    cellLp.setMarginStart(dp(context, 10));
                 }
-            });
-            row.addView(close, new LinearLayout.LayoutParams(dp(context, 32), dp(context, 32)));
-
-            row.setOnClickListener(v -> {
-                hideTabSheet();
-                selectTab(idx);
-            });
-            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-            if (i > 0) {
-                rLp.topMargin = dp(context, 6);
+                if (idx < tabs.size()) {
+                    rowLayout.addView(buildTabCard(idx), cellLp);
+                } else {
+                    rowLayout.addView(new View(context), cellLp);
+                }
             }
-            list.addView(row, rLp);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            if (i > 0) {
+                rowLp.topMargin = dp(context, 10);
+            }
+            grid.addView(rowLayout, rowLp);
         }
-        scroll.addView(list, new FrameLayout.LayoutParams(MATCH, WRAP));
+        scroll.addView(grid, new FrameLayout.LayoutParams(MATCH, WRAP));
         LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                MATCH, tabs.size() > 5 ? dp(context, 280) : WRAP);
-        scLp.topMargin = dp(context, 10);
+                MATCH, tabs.size() > 4 ? dp(context, 330) : WRAP);
+        scLp.topMargin = dp(context, 12);
         sheet.addView(scroll, scLp);
 
         FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
                 Math.min(dp(context, 344), Math.max(dp(context, 280), contentStage.getWidth() - dp(context, 28))),
                 WRAP,
-                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        sheetLp.topMargin = dp(context, 14);
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        sheetLp.bottomMargin = dp(context, 12);
         tabSheetHost.addView(sheet, sheetLp);
         tabSheetHost.setVisibility(VISIBLE);
     }
 
-    private void hideTabSheet() {
-        tabSheetHost.removeAllViews();
-        tabSheetHost.setVisibility(GONE);
-    }
+    /** One tab card in the grid switcher: thumbnail, title, host + detected videos, close button. */
+    private View buildTabCard(int idx) {
+        BrowserTab t = tabs.get(idx);
+        boolean current = idx == activeTabIndex;
+        boolean onPage = !t.showingHome && !t.url.isBlank();
 
-    // ---- Browser Overflow Menu ----
+        LinearLayout card = column(context);
+        card.setBackground(shape(context, current ? ACCENT_SOFT : SURFACE_SUBTLE, 14, current ? ACCENT : 0));
+        card.setClipToOutline(true);
 
-    private void showBrowserMenu(View anchor) {
-        LinearLayout panel = column(context);
-        panel.setPadding(dp(context, 12), dp(context, 10), dp(context, 12), dp(context, 12));
-
-        BrowserTab tab = activeTab();
-        boolean onPage = tab != null && !tab.showingHome && !tab.url.isBlank();
-
-        addMenuAction(panel, context.getString(R.string.browser_new_tab), false, () -> createNewTab(null, true));
-
+        FrameLayout thumb = new FrameLayout(context);
         if (onPage) {
-            boolean saved = prefs.isBookmarked(tab.url);
-            addMenuAction(panel,
-                    context.getString(saved ? R.string.browser_unbookmark : R.string.browser_bookmark_page),
-                    false,
-                    () -> {
-                        if (saved) {
-                            prefs.removeBookmark(tab.url);
-                            Toast.makeText(context, R.string.browser_bookmark_removed, Toast.LENGTH_SHORT).show();
-                        } else {
-                            prefs.addBookmark(tab.title, tab.url);
-                            Toast.makeText(context, R.string.browser_bookmark_added, Toast.LENGTH_SHORT).show();
-                        }
-                        refreshHomeBookmarks();
-                    });
+            thumb.setBackgroundColor(TAB_THUMB_COLORS[idx % TAB_THUMB_COLORS.length]);
+            String label = t.title.isBlank() ? formatDisplayHost(t.url) : t.title;
+            TextView letter = text(context, 22, ON_ACCENT);
+            letter.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            letter.setGravity(Gravity.CENTER);
+            letter.setText(label.isEmpty() ? "W" : label.substring(0, 1).toUpperCase(Locale.ROOT));
+            thumb.addView(letter, new FrameLayout.LayoutParams(MATCH, MATCH));
+        } else {
+            thumb.setBackgroundColor(PANEL);
+            ImageView logo = new ImageView(context);
+            logo.setImageResource(R.drawable.ic_duoniao_logo);
+            logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            thumb.addView(logo, new FrameLayout.LayoutParams(dp(context, 30), dp(context, 30), Gravity.CENTER));
         }
 
-        addMenuAction(panel, context.getString(R.string.browser_history), false,
-                () -> callbacks.onOpenSettingsRequested(true));
-        addMenuAction(panel, context.getString(R.string.settings_title), false,
-                () -> callbacks.onOpenSettingsRequested(false));
-        addMenuAction(panel, context.getString(R.string.browser_toggle_bottom_bar), false,
-                callbacks::onToggleBottomBarRequested);
+        if (onPage && t.loading && t.progress < 100) {
+            ProgressBar line = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+            line.setMax(100);
+            line.setProgress(Math.max(8, t.progress));
+            line.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            line.setProgressBackgroundTintList(ColorStateList.valueOf(0x33000000));
+            thumb.addView(line, new FrameLayout.LayoutParams(MATCH, dp(context, 3), Gravity.BOTTOM));
+        }
 
-        menuPopup = panelPopup(panel, 196);
-        menuPopup.setOnDismissListener(() -> menuPopup = null);
-        menuPopup.showAsDropDown(anchor, 0, dp(context, 8), Gravity.END);
+        ImageButton close = iconButton(context, Symbol.CLOSE, ON_ACCENT);
+        close.setBackground(shape(context, 0x99000000, 13, 0));
+        close.setOnClickListener(v -> {
+            closeTab(idx);
+            if (tabSheetHost.getVisibility() == VISIBLE) {
+                showTabSheet();
+            }
+        });
+        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(
+                dp(context, 26), dp(context, 26), Gravity.TOP | Gravity.END);
+        closeLp.topMargin = dp(context, 5);
+        closeLp.setMarginEnd(dp(context, 5));
+        thumb.addView(close, closeLp);
+        card.addView(thumb, new LinearLayout.LayoutParams(MATCH, dp(context, 92)));
+
+        LinearLayout info = column(context);
+        info.setPadding(dp(context, 9), dp(context, 7), dp(context, 9), dp(context, 9));
+        TextView tabTitle = text(context, 11, FOREGROUND);
+        tabTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        tabTitle.setSingleLine();
+        tabTitle.setEllipsize(TextUtils.TruncateAt.END);
+        tabTitle.setText(t.showingHome
+                ? context.getString(R.string.browser_new_tab)
+                : (t.title.isBlank() ? formatDisplayHost(t.url) : t.title));
+        info.addView(tabTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        if (onPage) {
+            TextView sub = text(context, 10, SECONDARY);
+            sub.setSingleLine();
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            String videoTag = t.detectedVideos.isEmpty()
+                    ? ""
+                    : " · " + context.getString(R.string.browser_tab_videos_badge, t.detectedVideos.size());
+            sub.setText(formatDisplayHost(t.url) + videoTag);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            subLp.topMargin = dp(context, 2);
+            info.addView(sub, subLp);
+        }
+        card.addView(info, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        card.setOnClickListener(v -> {
+            hideTabSheet();
+            selectTab(idx);
+        });
+        return card;
     }
 
-    private void addMenuAction(LinearLayout panel, String label, boolean primary, Runnable action) {
-        Button btn = button(context, R.string.confirm, primary);
-        btn.setText(label);
-        btn.setOnClickListener(v -> {
-            if (menuPopup != null) {
-                menuPopup.dismiss();
-            }
-            action.run();
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, dp(context, 36));
-        lp.bottomMargin = dp(context, 6);
-        panel.addView(btn, lp);
+    private void hideTabSheet() {
+        if (tabSheetHost != null) {
+            tabSheetHost.removeAllViews();
+            tabSheetHost.setVisibility(GONE);
+        }
+    }
+
+    // ---- Bottom-Anchored Browser Menu Sheet (triggered by ≡ in the top bar or bottom bar) ----
+
+    private void showMenuSheet() {
+        hideCaptureCard();
+        menuSheetHost.removeAllViews();
+
+        BrowserTab tab = activeTab();
+        boolean onPage = tab != null && !tab.showingHome && tab.url != null && !tab.url.isBlank();
+
+        LinearLayout sheet = column(context);
+        sheet.setBackground(shape(context, PANEL, 18, BORDER));
+        sheet.setElevation(dp(context, 14));
+        sheet.setPadding(dp(context, 10), dp(context, 10), dp(context, 10), dp(context, 8));
+        sheet.setOnClickListener(v -> {});
+
+        // 1. Resource Sniffing (reveal / hide floating capture bubble)
+        int detectedCount = onPage ? tab.detectedVideos.size() : 0;
+        boolean bubbleShown = onPage && tab.bubbleVisible;
+        String sniffTitle = context.getString(
+                bubbleShown ? R.string.browser_action_sniff_hide : R.string.browser_action_sniff_show);
+        String sniffSub;
+        if (bubbleShown) {
+            sniffSub = context.getString(R.string.browser_action_sniff_sub_shown);
+        } else if (detectedCount > 0) {
+            sniffSub = context.getString(R.string.browser_action_sniff_sub_found, detectedCount);
+        } else {
+            sniffSub = context.getString(R.string.browser_action_sniff_sub_idle);
+        }
+        String sniffBadge = (!bubbleShown && detectedCount > 0) ? String.valueOf(detectedCount) : null;
+        addMenuRow(sheet, Symbol.CAPTURE, sniffTitle, sniffSub, sniffBadge, -1, false, onPage,
+                () -> toggleSniffBubble(tab));
+
+        // 2. Background Video Auto-Crawl (silently binds current page URL as start URL)
+        boolean crawlRunning = BackgroundDiscoveryService.isRunning();
+        DiscoveryEngine.RunSnapshot snap = BackgroundDiscoveryService.getLastSnapshot();
+        String crawlTitle = context.getString(
+                crawlRunning ? R.string.browser_action_crawl_running : R.string.browser_action_crawl);
+        String crawlSub;
+        int crawlPercent = -1;
+        if (crawlRunning) {
+            crawlSub = context.getString(R.string.browser_action_crawl_running_sub,
+                    snap.videosFound, snap.targetVideos, snap.pagesVisited);
+            crawlPercent = Math.max(0, Math.min(100,
+                    Math.max(0, snap.videosFound) * 100 / Math.max(1, snap.targetVideos)));
+        } else {
+            crawlSub = context.getString(R.string.browser_action_crawl_sub);
+        }
+        addMenuRow(sheet, Symbol.DOWNLOAD, crawlTitle, crawlSub, null, crawlPercent, crawlRunning,
+                onPage || crawlRunning, () -> showPageAutoCrawlDialog(tab));
+
+        addMenuSeparator(sheet);
+
+        // 3. Page actions
+        boolean saved = onPage && prefs.isBookmarked(tab.url);
+        addMenuRow(sheet, Symbol.STAR,
+                context.getString(saved ? R.string.browser_unbookmark : R.string.browser_bookmark_page),
+                null, null, -1, false, onPage, this::toggleCurrentPageBookmark);
+
+        boolean desktopUa = prefs.isDesktopUa();
+        addMenuRow(sheet, Symbol.GLOBE,
+                desktopUa ? "切回移动版网页" : context.getString(R.string.browser_desktop_ua),
+                null, null, -1, false, true, () -> {
+                    prefs.setDesktopUa(!desktopUa);
+                    onExternalPrefsChanged(true);
+                });
+
+        addMenuRow(sheet, Symbol.HISTORY, context.getString(R.string.browser_history),
+                null, null, -1, false, true, () -> callbacks.onOpenSettingsRequested(true));
+
+        addMenuSeparator(sheet);
+
+        // 4. App entries
+        addMenuRow(sheet, Symbol.HOME, context.getString(R.string.browser_home),
+                null, null, -1, false, true, this::goHome);
+        addMenuRow(sheet, Symbol.SETTINGS, context.getString(R.string.settings_title),
+                null, null, -1, false, true, () -> callbacks.onOpenSettingsRequested(false));
+
+        FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
+                Math.min(dp(context, 344), Math.max(dp(context, 280), contentStage.getWidth() - dp(context, 28))),
+                WRAP,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        sheetLp.bottomMargin = dp(context, 12);
+        menuSheetHost.addView(sheet, sheetLp);
+        menuSheetHost.setVisibility(VISIBLE);
+    }
+
+    private void toggleSniffBubble(BrowserTab tab) {
+        if (tab == null || tab.showingHome) {
+            return;
+        }
+        tab.bubbleVisible = !tab.bubbleVisible;
+        if (tab.bubbleVisible) {
+            injectSnifferJs(tab);
+            Toast.makeText(context, R.string.browser_action_sniff_shown_toast, Toast.LENGTH_SHORT).show();
+        } else {
+            hideCaptureCard();
+            Toast.makeText(context, R.string.browser_action_sniff_hidden_toast, Toast.LENGTH_SHORT).show();
+        }
+        syncActiveTabUi();
+    }
+
+    private void showPageAutoCrawlDialog(BrowserTab tab) {
+        if (tab == null || tab.showingHome || tab.url == null || tab.url.isBlank()) {
+            Toast.makeText(context, R.string.browser_crawl_invalid_page_toast, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (BackgroundDiscoveryService.isRunning()) {
+            LinearLayout box = column(context);
+            int pad = dp(context, 18);
+            box.setPadding(pad, dp(context, 10), pad, dp(context, 4));
+            DiscoveryProgressView progressView = new DiscoveryProgressView(context);
+            progressView.bind(BackgroundDiscoveryService.getLastSnapshot());
+            box.addView(progressView, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+            AlertDialog dialog = new AlertDialog.Builder(context)
+                    .setTitle(R.string.browser_action_crawl_running)
+                    .setView(box)
+                    .setPositiveButton(R.string.browser_crawl_stop_btn, (d, w) -> {
+                        BackgroundDiscoveryService.stopRunning(context);
+                        Toast.makeText(context, R.string.browser_crawl_stopped_toast, Toast.LENGTH_SHORT).show();
+                    })
+                    .setNeutralButton(R.string.discovery_open_page, (d, w) -> callbacks.onOpenDiscoveryRequested())
+                    .setNegativeButton(R.string.overlay_close, null)
+                    .create();
+            BackgroundDiscoveryService.StatusListener liveListener =
+                    snapshot -> mainHandler.post(() -> {
+                        if (dialog.isShowing()) {
+                            progressView.bind(snapshot);
+                        }
+                    });
+            BackgroundDiscoveryService.addStatusListener(liveListener);
+            dialog.setOnDismissListener(d -> BackgroundDiscoveryService.removeStatusListener(liveListener));
+            dialog.show();
+            return;
+        }
+
+        // Capture current webpage URL internally; never display the raw URL in the frontend dialog.
+        final String startUrl = tab.url.trim();
+        final String pageTitle = tab.title == null ? "" : tab.title.trim();
+        final DiscoverySeed existingSeed = discoveryConfigStore.findByStartUrl(startUrl);
+        final DiscoveryConfigStore.DiscoverySettings curSettings = discoveryConfigStore.getSettings();
+
+        final int[] targetCount = {curSettings.videosPerRun};
+        final int[] maxDepth = {existingSeed != null ? existingSeed.maxDepth : 2};
+
+        LinearLayout form = column(context);
+        int pad = dp(context, 18);
+        form.setPadding(pad, dp(context, 10), pad, dp(context, 4));
+
+        TextView hint = text(context, 12, SECONDARY);
+        hint.setText(R.string.browser_crawl_dialog_hint);
+        hint.setLineSpacing(dp(context, 2), 1f);
+        form.addView(hint, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Stepper 1: Target video count
+        TextView countValue = text(context, 13, FOREGROUND);
+        countValue.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        countValue.setText(targetCount[0] + " 个");
+        form.addView(buildCrawlStepperRow(
+                context.getString(R.string.browser_crawl_target_label),
+                countValue,
+                () -> {
+                    targetCount[0] = Math.max(1, targetCount[0] - 1);
+                    countValue.setText(targetCount[0] + " 个");
+                },
+                () -> {
+                    targetCount[0] = Math.min(15, targetCount[0] + 1);
+                    countValue.setText(targetCount[0] + " 个");
+                }),
+                spacedCrawlLp(12));
+
+        // Stepper 2: Crawl depth
+        TextView depthValue = text(context, 13, FOREGROUND);
+        depthValue.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        depthValue.setText(maxDepth[0] + " 层");
+        form.addView(buildCrawlStepperRow(
+                context.getString(R.string.browser_crawl_depth_label),
+                depthValue,
+                () -> {
+                    maxDepth[0] = Math.max(DiscoverySeed.MIN_DEPTH, maxDepth[0] - 1);
+                    depthValue.setText(maxDepth[0] + " 层");
+                },
+                () -> {
+                    maxDepth[0] = Math.min(DiscoverySeed.MAX_DEPTH, maxDepth[0] + 1);
+                    depthValue.setText(maxDepth[0] + " 层");
+                }),
+                spacedCrawlLp(8));
+
+        // Optional video prefer keywords
+        EditText preferInput = new EditText(context);
+        preferInput.setHint(R.string.browser_crawl_prefer_hint);
+        preferInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        preferInput.setTextSize(13);
+        if (existingSeed != null && !existingSeed.preferKeywords.isEmpty()) {
+            preferInput.setText(DiscoverySeed.formatKeywords(existingSeed.preferKeywords));
+        }
+        form.addView(preferInput, spacedCrawlLp(10));
+
+        // Optional block keywords
+        EditText blockInput = new EditText(context);
+        blockInput.setHint(R.string.browser_crawl_block_hint);
+        blockInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        blockInput.setTextSize(13);
+        if (existingSeed != null && !existingSeed.blockKeywords.isEmpty()) {
+            blockInput.setText(DiscoverySeed.formatKeywords(existingSeed.blockKeywords));
+        }
+        form.addView(blockInput, spacedCrawlLp(6));
+
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.browser_crawl_dialog_title)
+                .setView(form)
+                .setPositiveButton(R.string.browser_crawl_start_btn, (d, w) -> {
+                    String rawPrefer = preferInput.getText().toString();
+                    String rawBlock = blockInput.getText().toString();
+                    DiscoverySeed seed;
+                    if (existingSeed != null) {
+                        seed = existingSeed.withUpdatedPreferences(
+                                existingSeed.name,
+                                startUrl,
+                                DiscoverySeed.parseKeywords(rawPrefer),
+                                DiscoverySeed.parseKeywords(rawBlock),
+                                maxDepth[0]).withEnabled(true);
+                    } else {
+                        String seedName = !pageTitle.isBlank() ? pageTitle : formatDisplayHost(startUrl);
+                        seed = DiscoverySeed.create(startUrl, seedName, rawPrefer, rawBlock, maxDepth[0]);
+                    }
+                    if (!seed.isValid()) {
+                        Toast.makeText(context, R.string.browser_crawl_invalid_page_toast, Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    discoveryConfigStore.saveSettings(curSettings.withVideosPerRun(targetCount[0]));
+                    discoveryConfigStore.upsert(seed);
+                    if (BackgroundDiscoveryService.startManualRun(context, seed.id)) {
+                        Toast.makeText(context, R.string.browser_crawl_started_toast, Toast.LENGTH_SHORT).show();
+                        updatePageActionsIndicator();
+                    }
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private LinearLayout buildCrawlStepperRow(String label, TextView valueView,
+                                              Runnable onMinus, Runnable onPlus) {
+        LinearLayout r = row(context);
+        r.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
+        r.setBackground(shape(context, SURFACE_SUBTLE, 12, 0));
+
+        TextView lbl = text(context, 13, FOREGROUND);
+        lbl.setText(label);
+        r.addView(lbl, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        Button minus = button(context, R.string.app_name, false);
+        minus.setText("-");
+        minus.setTextSize(14);
+        minus.setPadding(0, 0, 0, 0);
+        minus.setBackground(shape(context, PANEL, 14, BORDER));
+        minus.setOnClickListener(v -> onMinus.run());
+        r.addView(minus, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 28)));
+
+        valueView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(dp(context, 48), WRAP);
+        r.addView(valueView, valLp);
+
+        Button plus = button(context, R.string.app_name, false);
+        plus.setText("+");
+        plus.setTextSize(14);
+        plus.setPadding(0, 0, 0, 0);
+        plus.setBackground(shape(context, PANEL, 14, BORDER));
+        plus.setOnClickListener(v -> onPlus.run());
+        r.addView(plus, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 28)));
+        return r;
+    }
+
+    private LinearLayout.LayoutParams spacedCrawlLp(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(context, topDp);
+        return lp;
+    }
+
+    private void hideMenuSheet() {
+        if (menuSheetHost != null) {
+            menuSheetHost.removeAllViews();
+            menuSheetHost.setVisibility(GONE);
+        }
+    }
+
+    /**
+     * One browser-menu row: icon + title + optional subtitle / thin progress bar + optional badge.
+     *
+     * @param progressPercent 0..100 draws a thin progress bar under the subtitle, -1 hides it
+     * @param accentTint      highlights the row as an active background task
+     * @param enabled         disabled rows are dimmed and do not react to taps
+     */
+    private void addMenuRow(LinearLayout panel, Symbol symbol, String titleText, String subtitleText,
+                            String badgeText, int progressPercent, boolean accentTint,
+                            boolean enabled, Runnable action) {
+        LinearLayout row = row(context);
+        row.setPadding(dp(context, 10), dp(context, 9), dp(context, 10), dp(context, 9));
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x16000000),
+                shape(context, accentTint ? ACCENT_SOFT : 0x00000000, 12, 0), null));
+        row.setEnabled(enabled);
+        row.setAlpha(enabled ? 1f : 0.4f);
+
+        ImageView icon = new ImageView(context);
+        icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        icon.setImageDrawable(new ControlIcon(context, symbol, accentTint ? ACCENT : FOREGROUND, 20));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(context, 20), dp(context, 20));
+        iconLp.setMarginEnd(dp(context, 12));
+        row.addView(icon, iconLp);
+
+        LinearLayout texts = column(context);
+        TextView title = text(context, 13, accentTint ? ACCENT : FOREGROUND);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setText(titleText);
+        texts.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        if (subtitleText != null && !subtitleText.isEmpty()) {
+            TextView sub = text(context, 11, SECONDARY);
+            sub.setSingleLine(true);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            sub.setText(subtitleText);
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            subLp.topMargin = dp(context, 2);
+            texts.addView(sub, subLp);
+        }
+
+        if (progressPercent >= 0) {
+            ProgressBar bar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setProgress(progressPercent);
+            bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            bar.setProgressBackgroundTintList(ColorStateList.valueOf(0x00000000));
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(MATCH, dp(context, 3));
+            barLp.topMargin = dp(context, 5);
+            texts.addView(bar, barLp);
+        }
+
+        row.addView(texts, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        if (badgeText != null && !badgeText.isEmpty()) {
+            TextView badge = text(context, 10, ON_ACCENT);
+            badge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            badge.setText(badgeText);
+            badge.setPadding(dp(context, 7), dp(context, 2), dp(context, 7), dp(context, 2));
+            badge.setBackground(shape(context, ACCENT, 10, 0));
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+            bLp.setMarginStart(dp(context, 6));
+            row.addView(badge, bLp);
+        }
+
+        if (enabled) {
+            row.setOnClickListener(v -> {
+                hideMenuSheet();
+                action.run();
+            });
+        }
+        panel.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    private void addMenuSeparator(LinearLayout panel) {
+        View sep = divider(context);
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(MATCH, dp(context, 1));
+        sepLp.topMargin = dp(context, 4);
+        sepLp.bottomMargin = dp(context, 4);
+        panel.addView(sep, sepLp);
     }
 
     private void hideKeyboard(View v) {

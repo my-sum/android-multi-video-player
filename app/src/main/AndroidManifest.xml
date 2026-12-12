@@ -67,7 +67,12 @@
         </activity>
 
         <service
-            android:name=".BackgroundSniffService"
+            android:name=".sniffer.BackgroundSniffService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
+        <service
+            android:name=".discovery.BackgroundDiscoveryService"
             android:exported="false"
             android:foregroundServiceType="shortService" />
     </application>

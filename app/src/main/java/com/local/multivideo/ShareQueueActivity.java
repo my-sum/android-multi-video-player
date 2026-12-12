@@ -9,18 +9,19 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.widget.Toast;
 
+import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.player.PlaylistStore;
+import com.local.multivideo.sniffer.BackgroundSniffService;
+import com.local.multivideo.sniffer.VideoSniffer;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 public final class ShareQueueActivity extends Activity {
-    private static final Pattern URL_PATTERN = Pattern.compile("https?://[^\\s<>\"'\\u4e00-\\u9fff]+",
-            Pattern.CASE_INSENSITIVE);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,12 +87,12 @@ public final class ShareQueueActivity extends Activity {
                 return;
             }
             String text = rawText.toString().trim();
-            String url = extractFirstUrl(text);
+            String url = VideoSniffer.extractFirstUrl(text);
             if (url == null) {
                 toast(R.string.share_invalid_link);
                 return;
             }
-            String fallbackTitle = extractTitleFromSharedText(text, url);
+            String fallbackTitle = VideoSniffer.extractTitleFromSharedText(text, url);
             String title = extractIntentTitle(intent, fallbackTitle);
             handleSharedHttpUrl(store, url, title, extractIntentHeaders(intent), intent.getType());
         }
@@ -220,31 +221,6 @@ public final class ShareQueueActivity extends Activity {
             headers.put("Cookie", cookie.trim());
         }
         return headers;
-    }
-
-    static String extractFirstUrl(String text) {
-        if (text == null || text.isBlank()) {
-            return null;
-        }
-        Matcher matcher = URL_PATTERN.matcher(text);
-        if (!matcher.find()) {
-            return null;
-        }
-        String url = matcher.group();
-        while (url.endsWith(".") || url.endsWith(",") || url.endsWith(")") || url.endsWith("]")
-                || url.endsWith("。") || url.endsWith("，") || url.endsWith("；") || url.endsWith(";")) {
-            url = url.substring(0, url.length() - 1);
-        }
-        return url.isBlank() ? null : url;
-    }
-
-    static String extractTitleFromSharedText(String fullText, String url) {
-        String remainder = fullText.replace(url, "").trim();
-        remainder = remainder.replaceAll("[\\r\\n]+", " ").trim();
-        if (remainder.length() > 80) {
-            remainder = remainder.substring(0, 80).trim();
-        }
-        return remainder.isBlank() ? null : remainder;
     }
 
     private String queryDisplayName(Uri uri) {

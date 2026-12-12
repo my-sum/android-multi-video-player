@@ -1,9 +1,10 @@
-package com.local.multivideo;
+package com.local.multivideo.browser;
 
-import static com.local.multivideo.PlayerTheme.*;
+import static com.local.multivideo.core.PlayerTheme.*;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.text.Editable;
@@ -23,10 +24,20 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.local.multivideo.R;
+import com.local.multivideo.archive.CategoryArchiveStore;
+import com.local.multivideo.archive.CategoryArchiveView;
+import com.local.multivideo.discovery.BackgroundDiscoveryService;
+import com.local.multivideo.discovery.DiscoveryConfigStore;
+import com.local.multivideo.discovery.DiscoveryEngine;
+import com.local.multivideo.discovery.DiscoverySettingsView;
+import com.local.multivideo.discovery.DiscoveryStore;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -38,10 +49,12 @@ import java.util.Locale;
  * Full-screen Settings workspace accessible directly from the bottom bar.
  * Hosts unlimited searchable browsing history, bookmark manager, browser preferences, and display settings.
  */
-final class SettingsWorkspaceView extends FrameLayout {
-    interface Callbacks {
+public final class SettingsWorkspaceView extends FrameLayout {
+    public interface Callbacks {
         void onOpenUrlInBrowser(String url);
         void onBrowserPrefsChanged(boolean reloadUa);
+        void onArchivedVideoQueued(boolean openPlayerNow);
+        void onExitSettingsToOrigin();
         boolean isShowBottomBar();
         boolean isShowControls();
         boolean isShowTitles();
@@ -65,12 +78,18 @@ final class SettingsWorkspaceView extends FrameLayout {
     private static final int PAGE_MAIN = 0;
     private static final int PAGE_HISTORY = 1;
     private static final int PAGE_BOOKMARKS = 2;
+    private static final int PAGE_DISCOVERY = 3;
+    private static final int PAGE_ARCHIVE = 4;
 
     private final Context context;
     private final Callbacks callbacks;
     private final BrowserPrefsStore prefs;
+    private final DiscoveryConfigStore discoveryConfigStore;
+    private final DiscoveryStore discoveryStore;
+    private final CategoryArchiveStore archiveStore;
 
     private int activePage = PAGE_MAIN;
+    private boolean returnDirectlyToOrigin;
     private int safeLeft;
     private int safeTop;
     private int safeRight;
@@ -80,6 +99,9 @@ final class SettingsWorkspaceView extends FrameLayout {
     private LinearLayout mainHeader;
     private TextView historyCountText;
     private TextView bookmarksCountText;
+    private TextView archiveSummaryText;
+    private TextView discoverySummaryText;
+    private ProgressBar discoveryProgressBar;
     private TextView engineValueText;
     private Switch desktopUaSwitch;
     private Switch adBlockSwitch;
@@ -89,6 +111,8 @@ final class SettingsWorkspaceView extends FrameLayout {
     private Switch snapSwitch;
     private Switch resizeSwitch;
     private boolean bindingSwitches;
+    private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
+            snapshot -> post(this::refreshDiscoverySummary);
 
     // Full-screen searchable History subpage
     private LinearLayout historyPage;
@@ -109,26 +133,43 @@ final class SettingsWorkspaceView extends FrameLayout {
     private TextView bookmarksHeaderTitle;
     private LinearLayout bookmarksListContainer;
 
-    SettingsWorkspaceView(Context context, Callbacks callbacks) {
+    // Full-screen Auto Discovery configuration subpage
+    private DiscoverySettingsView discoveryPage;
+
+    // Full-screen Category Archive subpage (overview -> category video list)
+    private CategoryArchiveView archivePage;
+
+    public SettingsWorkspaceView(Context context, Callbacks callbacks) {
         super(context);
         this.context = context;
         this.callbacks = callbacks;
         this.prefs = new BrowserPrefsStore(context);
+        this.discoveryConfigStore = DiscoveryConfigStore.get(context);
+        this.discoveryStore = DiscoveryStore.get(context);
+        this.archiveStore = CategoryArchiveStore.get(context);
         setBackgroundColor(BACKGROUND);
 
         buildMainPage();
         buildHistoryPage();
         buildBookmarksPage();
+        buildDiscoveryPage();
+        buildArchivePage();
         showPage(PAGE_MAIN);
     }
 
-    void updateSafeInsets(int left, int top, int right) {
+    public void updateSafeInsets(int left, int top, int right) {
         safeLeft = left;
         safeTop = top;
         safeRight = right;
         applyHeaderInsets(mainHeader);
         applyHeaderInsets(historyHeader);
         applyHeaderInsets(bookmarksHeader);
+        if (discoveryPage != null) {
+            discoveryPage.updateSafeInsets(left, top, right);
+        }
+        if (archivePage != null) {
+            archivePage.updateSafeInsets(left, top, right);
+        }
     }
 
     private void applyHeaderInsets(View header) {
@@ -141,22 +182,54 @@ final class SettingsWorkspaceView extends FrameLayout {
         }
     }
 
-    void refresh() {
+    public void refresh() {
         refreshMainSummary();
         if (activePage == PAGE_HISTORY) {
             refreshFilteredHistory();
         } else if (activePage == PAGE_BOOKMARKS) {
             refreshBookmarksPage();
+        } else if (activePage == PAGE_DISCOVERY && discoveryPage != null) {
+            discoveryPage.refresh();
+        } else if (activePage == PAGE_ARCHIVE && archivePage != null) {
+            archivePage.refresh();
         }
     }
 
-    void openHistorySubpage() {
+    public void openMainPage() {
+        returnDirectlyToOrigin = false;
+        showPage(PAGE_MAIN);
+    }
+
+    public void openHistorySubpage(boolean returnToOrigin) {
+        returnDirectlyToOrigin = returnToOrigin;
         showPage(PAGE_HISTORY);
     }
 
-    boolean handleBackPressed() {
+    public void openDiscoverySubpage(boolean returnToOrigin) {
+        returnDirectlyToOrigin = returnToOrigin;
+        showPage(PAGE_DISCOVERY);
+    }
+
+    public void openArchiveSubpage(boolean returnToOrigin) {
+        returnDirectlyToOrigin = returnToOrigin;
+        showPage(PAGE_ARCHIVE);
+    }
+
+    public boolean handleBackPressed() {
+        return navigateBackFromSubpage();
+    }
+
+    private boolean navigateBackFromSubpage() {
+        if (activePage == PAGE_ARCHIVE && archivePage != null && archivePage.handleBackPressed()) {
+            return true;
+        }
         if (activePage != PAGE_MAIN) {
+            boolean exitToOrigin = returnDirectlyToOrigin;
+            returnDirectlyToOrigin = false;
             showPage(PAGE_MAIN);
+            if (exitToOrigin) {
+                callbacks.onExitSettingsToOrigin();
+            }
             return true;
         }
         return false;
@@ -170,6 +243,12 @@ final class SettingsWorkspaceView extends FrameLayout {
         mainPage.setVisibility(page == PAGE_MAIN ? VISIBLE : GONE);
         historyPage.setVisibility(page == PAGE_HISTORY ? VISIBLE : GONE);
         bookmarksPage.setVisibility(page == PAGE_BOOKMARKS ? VISIBLE : GONE);
+        if (discoveryPage != null) {
+            discoveryPage.setVisibility(page == PAGE_DISCOVERY ? VISIBLE : GONE);
+        }
+        if (archivePage != null) {
+            archivePage.setVisibility(page == PAGE_ARCHIVE ? VISIBLE : GONE);
+        }
         if (page == PAGE_MAIN) {
             refreshMainSummary();
         } else if (page == PAGE_HISTORY) {
@@ -179,6 +258,10 @@ final class SettingsWorkspaceView extends FrameLayout {
             refreshFilteredHistory();
         } else if (page == PAGE_BOOKMARKS) {
             refreshBookmarksPage();
+        } else if (page == PAGE_DISCOVERY && discoveryPage != null) {
+            discoveryPage.refresh();
+        } else if (page == PAGE_ARCHIVE && archivePage != null) {
+            archivePage.resetToOverview();
         }
     }
 
@@ -213,13 +296,33 @@ final class SettingsWorkspaceView extends FrameLayout {
 
         historyCountText = text(context, 12, SECONDARY);
         dataCard.addView(buildNavRow(context.getString(R.string.browser_history), historyCountText,
-                () -> showPage(PAGE_HISTORY)), new LinearLayout.LayoutParams(MATCH, WRAP));
+                () -> {
+                    returnDirectlyToOrigin = false;
+                    showPage(PAGE_HISTORY);
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
 
         bookmarksCountText = text(context, 12, SECONDARY);
         dataCard.addView(buildNavRow(context.getString(R.string.settings_bookmarks), bookmarksCountText,
-                () -> showPage(PAGE_BOOKMARKS)), new LinearLayout.LayoutParams(MATCH, WRAP));
+                () -> {
+                    returnDirectlyToOrigin = false;
+                    showPage(PAGE_BOOKMARKS);
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        archiveSummaryText = text(context, 12, ACCENT);
+        archiveSummaryText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dataCard.addView(buildNavRow(context.getString(R.string.archive_title), archiveSummaryText,
+                () -> {
+                    returnDirectlyToOrigin = false;
+                    showPage(PAGE_ARCHIVE);
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        dataCard.addView(buildDiscoveryRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         content.addView(dataCard, new LinearLayout.LayoutParams(MATCH, WRAP));
 
@@ -342,6 +445,14 @@ final class SettingsWorkspaceView extends FrameLayout {
         int bookmarkCount = prefs.getBookmarks().size();
         bookmarksCountText.setText(context.getString(R.string.settings_count_bookmarks, bookmarkCount));
 
+        int catCount = archiveStore.getCategoryCount();
+        int archivedCount = archiveStore.getTotalArchivedCount();
+        archiveSummaryText.setText(catCount == 0
+                ? context.getString(R.string.archive_settings_empty_summary)
+                : context.getString(R.string.archive_settings_summary, catCount, archivedCount));
+
+        refreshDiscoverySummary();
+
         engineValueText.setText(prefs.getSearchEngineName());
 
         bindingSwitches = true;
@@ -353,6 +464,101 @@ final class SettingsWorkspaceView extends FrameLayout {
         snapSwitch.setChecked(callbacks.isSnapToEdges());
         resizeSwitch.setChecked(callbacks.isAlwaysShowResize());
         bindingSwitches = false;
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
+        refreshDiscoverySummary();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        BackgroundDiscoveryService.removeStatusListener(discoveryStatusListener);
+        super.onDetachedFromWindow();
+    }
+
+    /** Settings entry row for Auto Discovery: summary text plus a thin live bar while crawling. */
+    private View buildDiscoveryRow() {
+        LinearLayout r = row(context);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(context, 14), dp(context, 14), dp(context, 14), dp(context, 14));
+
+        TextView lbl = text(context, 14, FOREGROUND);
+        lbl.setText(R.string.discovery_settings_title);
+        r.addView(lbl, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        LinearLayout trailing = column(context);
+        discoverySummaryText = text(context, 12, ACCENT);
+        discoverySummaryText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        discoverySummaryText.setGravity(Gravity.END);
+        trailing.addView(discoverySummaryText, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        discoveryProgressBar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+        discoveryProgressBar.setMax(100);
+        discoveryProgressBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        discoveryProgressBar.setProgressBackgroundTintList(ColorStateList.valueOf(0x00000000));
+        discoveryProgressBar.setVisibility(GONE);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(context, 96), dp(context, 3));
+        barLp.topMargin = dp(context, 5);
+        trailing.addView(discoveryProgressBar, barLp);
+        r.addView(trailing, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        TextView chevron = text(context, 15, SECONDARY);
+        chevron.setText("›");
+        LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        chevLp.setMarginStart(dp(context, 8));
+        r.addView(chevron, chevLp);
+
+        r.setOnClickListener(v -> {
+            returnDirectlyToOrigin = false;
+            showPage(PAGE_DISCOVERY);
+        });
+        return r;
+    }
+
+    private void refreshDiscoverySummary() {
+        if (discoverySummaryText == null || discoveryProgressBar == null) {
+            return;
+        }
+        if (BackgroundDiscoveryService.isRunning()) {
+            DiscoveryEngine.RunSnapshot snap = BackgroundDiscoveryService.getLastSnapshot();
+            int target = Math.max(1, snap.targetVideos);
+            int found = Math.max(0, snap.videosFound);
+            discoverySummaryText.setText(context.getString(
+                    R.string.discovery_running_summary, found, snap.targetVideos));
+            discoveryProgressBar.setVisibility(VISIBLE);
+            discoveryProgressBar.setProgress(Math.max(0, Math.min(100, found * 100 / target)), true);
+        } else {
+            int seedCount = discoveryConfigStore.size();
+            int unwatchedCount = discoveryStore.getUnwatchedCount();
+            discoverySummaryText.setText(context.getString(
+                    R.string.discovery_settings_summary, seedCount, unwatchedCount));
+            discoveryProgressBar.setVisibility(GONE);
+        }
+    }
+
+    private void buildDiscoveryPage() {
+        discoveryPage = new DiscoverySettingsView(context, this::navigateBackFromSubpage);
+        discoveryPage.setVisibility(GONE);
+        addView(discoveryPage, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    private void buildArchivePage() {
+        archivePage = new CategoryArchiveView(context, new CategoryArchiveView.Callbacks() {
+            @Override
+            public void onBackToSettings() {
+                navigateBackFromSubpage();
+            }
+
+            @Override
+            public void onArchivedVideoQueued(boolean openPlayerNow) {
+                callbacks.onArchivedVideoQueued(openPlayerNow);
+            }
+        });
+        archivePage.setVisibility(GONE);
+        addView(archivePage, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
 
     // ---- Full-screen Searchable History Subpage ----
@@ -368,7 +574,7 @@ final class SettingsWorkspaceView extends FrameLayout {
         applyHeaderInsets(historyHeader);
 
         ImageButton backBtn = iconButton(context, Symbol.BACK, FOREGROUND);
-        backBtn.setOnClickListener(v -> showPage(PAGE_MAIN));
+        backBtn.setOnClickListener(v -> navigateBackFromSubpage());
         LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
         backLp.setMarginEnd(dp(context, 6));
         historyHeader.addView(backBtn, backLp);
@@ -589,7 +795,7 @@ final class SettingsWorkspaceView extends FrameLayout {
         applyHeaderInsets(bookmarksHeader);
 
         ImageButton backBtn = iconButton(context, Symbol.BACK, FOREGROUND);
-        backBtn.setOnClickListener(v -> showPage(PAGE_MAIN));
+        backBtn.setOnClickListener(v -> navigateBackFromSubpage());
         LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(context, 34), dp(context, 34));
         backLp.setMarginEnd(dp(context, 6));
         bookmarksHeader.addView(backBtn, backLp);

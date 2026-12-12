@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.sniffer;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -10,6 +10,11 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Bundle;
 import android.os.IBinder;
+
+import com.local.multivideo.MainActivity;
+import com.local.multivideo.R;
+import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.player.PlaylistStore;
 
 import java.util.ArrayDeque;
 import java.util.LinkedHashMap;
@@ -52,11 +57,11 @@ public final class BackgroundSniffService extends Service {
     private int batchFailedCount;
     private String lastAddedTitle;
 
-    static void enqueue(Context context, String url, String title, Map<String, String> headers) {
+    public static void enqueue(Context context, String url, String title, Map<String, String> headers) {
         enqueue(context, url, title, headers, false);
     }
 
-    static void enqueue(Context context, String url, String title,
+    public static void enqueue(Context context, String url, String title,
                         Map<String, String> headers, boolean autoCapture) {
         Intent intent = new Intent(context, BackgroundSniffService.class);
         intent.putExtra(EXTRA_URL, url);

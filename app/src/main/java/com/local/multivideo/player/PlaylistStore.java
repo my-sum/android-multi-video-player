@@ -1,8 +1,10 @@
-package com.local.multivideo;
+package com.local.multivideo.player;
 
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
+
+import com.local.multivideo.core.VideoSource;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -16,8 +18,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
-final class PlaylistStore {
-    interface Listener {
+public final class PlaylistStore {
+    public interface Listener {
         void onPlaylistChanged();
     }
 
@@ -37,7 +39,7 @@ final class PlaylistStore {
         load();
     }
 
-    static PlaylistStore get(Context context) {
+    public static PlaylistStore get(Context context) {
         if (instance == null) {
             synchronized (PlaylistStore.class) {
                 if (instance == null) {
@@ -48,31 +50,31 @@ final class PlaylistStore {
         return instance;
     }
 
-    void addListener(Listener listener) {
+    public void addListener(Listener listener) {
         if (listener != null) {
             listeners.add(listener);
         }
     }
 
-    void removeListener(Listener listener) {
+    public void removeListener(Listener listener) {
         if (listener != null) {
             listeners.remove(listener);
         }
     }
 
-    synchronized List<VideoSource> getAll() {
+    public synchronized List<VideoSource> getAll() {
         return Collections.unmodifiableList(new ArrayList<>(items));
     }
 
-    synchronized int size() {
+    public synchronized int size() {
         return items.size();
     }
 
-    synchronized boolean containsUri(Uri uri) {
+    public synchronized boolean containsUri(Uri uri) {
         return findByUri(uri) != null;
     }
 
-    synchronized VideoSource findById(String id) {
+    public synchronized VideoSource findById(String id) {
         if (id == null) {
             return null;
         }
@@ -84,7 +86,7 @@ final class PlaylistStore {
         return null;
     }
 
-    synchronized VideoSource findByUri(Uri uri) {
+    public synchronized VideoSource findByUri(Uri uri) {
         if (uri == null) {
             return null;
         }
@@ -96,7 +98,7 @@ final class PlaylistStore {
         return null;
     }
 
-    boolean add(VideoSource source, boolean markPendingForStage) {
+    public boolean add(VideoSource source, boolean markPendingForStage) {
         boolean changed;
         synchronized (this) {
             if (source == null || containsUri(source.uri)) {
@@ -115,7 +117,32 @@ final class PlaylistStore {
         return true;
     }
 
-    List<VideoSource> addAll(Collection<VideoSource> sources, boolean markPendingForStage) {
+    /**
+     * Ensures {@code source} is in the playlist and queued to appear on the player stage.
+     * Returns true if newly inserted into the playlist, false if it was already present.
+     */
+    public boolean addOrStage(VideoSource source) {
+        if (source == null || source.uri == null) {
+            return false;
+        }
+        boolean newlyAdded = false;
+        synchronized (this) {
+            VideoSource existing = findByUri(source.uri);
+            if (existing == null) {
+                items.add(source);
+                pendingStageIds.add(source.id);
+                persist();
+                newlyAdded = true;
+            } else {
+                pendingStageIds.add(existing.id);
+                persistPending();
+            }
+        }
+        notifyListeners();
+        return newlyAdded;
+    }
+
+    public List<VideoSource> addAll(Collection<VideoSource> sources, boolean markPendingForStage) {
         List<VideoSource> added = new ArrayList<>();
         synchronized (this) {
             for (VideoSource source : sources) {
@@ -138,7 +165,42 @@ final class PlaylistStore {
         return added;
     }
 
-    boolean removeById(String id) {
+    public boolean updateSource(String id, Uri oldUri, VideoSource updated) {
+        if (updated == null || updated.uri == null) {
+            return false;
+        }
+        boolean changed = false;
+        synchronized (this) {
+            int targetIndex = -1;
+            if (id != null && !id.isBlank()) {
+                for (int i = 0; i < items.size(); i++) {
+                    if (id.equals(items.get(i).id)) {
+                        targetIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (targetIndex < 0 && oldUri != null) {
+                for (int i = 0; i < items.size(); i++) {
+                    if (oldUri.equals(items.get(i).uri)) {
+                        targetIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (targetIndex >= 0) {
+                items.set(targetIndex, updated);
+                persist();
+                changed = true;
+            }
+        }
+        if (changed) {
+            notifyListeners();
+        }
+        return changed;
+    }
+
+    public boolean removeById(String id) {
         boolean removed = false;
         synchronized (this) {
             for (int i = 0; i < items.size(); i++) {
@@ -157,7 +219,7 @@ final class PlaylistStore {
         return removed;
     }
 
-    boolean removeByUri(Uri uri) {
+    public boolean removeByUri(Uri uri) {
         boolean removed = false;
         synchronized (this) {
             for (int i = 0; i < items.size(); i++) {
@@ -177,7 +239,7 @@ final class PlaylistStore {
         return removed;
     }
 
-    boolean move(int fromIndex, int toIndex) {
+    public boolean move(int fromIndex, int toIndex) {
         boolean moved;
         synchronized (this) {
             if (fromIndex < 0 || fromIndex >= items.size()
@@ -196,7 +258,7 @@ final class PlaylistStore {
         return true;
     }
 
-    void clear() {
+    public void clear() {
         boolean hadItems;
         synchronized (this) {
             hadItems = !items.isEmpty();
@@ -209,7 +271,7 @@ final class PlaylistStore {
         }
     }
 
-    synchronized List<VideoSource> consumePendingForStage() {
+    public synchronized List<VideoSource> consumePendingForStage() {
         if (pendingStageIds.isEmpty()) {
             return Collections.emptyList();
         }

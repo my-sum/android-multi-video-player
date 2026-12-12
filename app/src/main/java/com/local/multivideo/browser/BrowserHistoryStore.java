@@ -1,4 +1,4 @@
-package com.local.multivideo;
+package com.local.multivideo.browser;
 
 import android.content.ContentValues;
 import android.content.Context;
