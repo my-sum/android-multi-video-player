@@ -9,6 +9,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.format.DateUtils;
 import android.util.LruCache;
+import android.view.View;
+import android.view.ViewTreeObserver;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -32,10 +34,13 @@ import static com.local.multivideo.core.PlayerTheme.*;
 @OptIn(markerClass = UnstableApi.class)
 public final class MediaPreview {
     private record Cover(Bitmap frame, String info, long duration) {}
-    private static final LruCache<String, Cover> cache = new LruCache<>(72);
+    private record Key(android.net.Uri uri, Map<String, String> headers) {
+        Key(VideoSource source) { this(source.uri, source.headers); }
+    }
+    private static final LruCache<Key, Cover> cache = new LruCache<>(72);
     private static final ExecutorService workers = Executors.newFixedThreadPool(2);
     private static final Handler main = new Handler(Looper.getMainLooper());
-    private static final Map<String, List<Consumer<Cover>>> pending = new HashMap<>();
+    private static final Map<Key, List<Consumer<Cover>>> pending = new HashMap<>();
 
     private MediaPreview() {}
 
@@ -56,8 +61,7 @@ public final class MediaPreview {
         Context ctx = image.getContext();
         String file = source.uri.getLastPathSegment();
         String fallback = file == null || file.isBlank() ? source.formatBadge() : file;
-        String key = source.uri.toString();
-        image.setTag(key);
+        if (image.getTag() instanceof Binding old) old.dispose();
         image.setContentDescription(ctx.getString(R.string.preview_video, source.title));
         image.setBackground(shape(ctx, VIDEO, 6, 0));
         image.setClipToOutline(true);
@@ -66,31 +70,78 @@ public final class MediaPreview {
         image.setOnClickListener(v -> preview(ctx, source));
         image.setOnLongClickListener(v -> { preview(ctx, source); return true; });
         if (info != null) info.setText(fallback);
-        var observer = image.getViewTreeObserver();
-        observer.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
-            public boolean onPreDraw() {
-                boolean current = key.equals(image.getTag());
-                if (current && !image.getGlobalVisibleRect(new Rect())) return true;
-                image.getViewTreeObserver().removeOnPreDrawListener(this);
-                if (current) load(ctx.getApplicationContext(), source, key, cover -> {
-                    if (!key.equals(image.getTag()) || !image.isAttachedToWindow()) return;
-                    if (cover.frame != null) {
-                        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                        image.setImageBitmap(cover.frame);
-                    }
-                    if (info != null && !cover.info.isEmpty()) info.setText(cover.info);
-                });
-                return true;
-            }
-        });
+        Binding binding = new Binding(image, info, source);
+        image.setTag(binding);
+        image.addOnAttachStateChangeListener(binding);
+        if (image.isAttachedToWindow()) binding.onViewAttachedToWindow(image);
     }
 
-    private static void load(Context ctx, VideoSource source, String key, Consumer<Cover> callback) {
+    private static final class Binding implements View.OnAttachStateChangeListener,
+            ViewTreeObserver.OnPreDrawListener, Consumer<Cover> {
+        private final ImageView image;
+        private final TextView info;
+        private final VideoSource source;
+        private final Key key;
+        private final Rect bounds = new Rect();
+        private ViewTreeObserver observer;
+
+        Binding(ImageView image, TextView info, VideoSource source) {
+            this.image = image;
+            this.info = info;
+            this.source = source;
+            this.key = new Key(source);
+        }
+
+        @Override public void onViewAttachedToWindow(View view) {
+            observer = view.getViewTreeObserver();
+            observer.addOnPreDrawListener(this);
+        }
+
+        private void stopObserving() {
+            if (observer != null && observer.isAlive()) observer.removeOnPreDrawListener(this);
+            observer = null;
+        }
+
+        @Override public void onViewDetachedFromWindow(View view) {
+            stopObserving();
+            List<Consumer<Cover>> waiting = pending.get(key);
+            if (waiting != null) waiting.remove(this);
+        }
+
+        void dispose() {
+            onViewDetachedFromWindow(image);
+            image.removeOnAttachStateChangeListener(this);
+            if (image.getTag() == this) image.setTag(null);
+        }
+
+        @Override public boolean onPreDraw() {
+            if (observer != null && image.getGlobalVisibleRect(bounds)) {
+                stopObserving();
+                load(image.getContext().getApplicationContext(), source, key, this);
+            }
+            return true;
+        }
+
+        @Override public void accept(Cover cover) {
+            if (image.getTag() != this) return;
+            dispose();
+            if (cover.frame != null) {
+                image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                image.setImageBitmap(cover.frame);
+            }
+            if (info != null && !cover.info.isEmpty()) info.setText(cover.info);
+        }
+    }
+
+    private static void load(Context ctx, VideoSource source, Key key, Consumer<Cover> callback) {
         Cover existing = cache.get(key);
         if (existing != null) { callback.accept(existing); return; }
-        List<Consumer<Cover>> waiting = pending.computeIfAbsent(key, k -> new ArrayList<>());
+        // An empty list still represents an active read whose last view has detached.
+        List<Consumer<Cover>> waiting = pending.get(key);
+        if (waiting != null) { waiting.add(callback); return; }
+        waiting = new ArrayList<>();
         waiting.add(callback);
-        if (waiting.size() > 1) return;
+        pending.put(key, waiting);
         workers.execute(() -> {
             Cover cover = read(ctx, source);
             main.post(() -> {
@@ -121,7 +172,7 @@ public final class MediaPreview {
     }
 
     public static void signature(Context c, VideoSource source, java.util.function.BiConsumer<Bitmap,Long> callback) {
-        load(c.getApplicationContext(), source, source.uri.toString(), cover -> callback.accept(cover.frame,cover.duration));
+        load(c.getApplicationContext(), source, new Key(source), cover -> callback.accept(cover.frame,cover.duration));
     }
 
     public static void preview(Context context, VideoSource source) {
@@ -136,13 +187,15 @@ public final class MediaPreview {
         player.setMediaItem(source.toMediaItem());
         AlertDialog dialog = new AlertDialog.Builder(context).setTitle(source.title)
                 .setView(surface).setNegativeButton(R.string.overlay_close, null).create();
+        Runnable close = dialog::dismiss;
         dialog.setOnDismissListener(d -> {
+            surface.removeCallbacks(close);
             surface.setPlayer(null);
             player.release();
         });
         dialog.show();
         player.prepare();
         player.play();
-        surface.postDelayed(dialog::dismiss, 12000);
+        surface.postDelayed(close, 12000);
     }
 }
