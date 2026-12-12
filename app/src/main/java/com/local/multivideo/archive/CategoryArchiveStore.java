@@ -270,14 +270,21 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
         if (categoryId == null || categoryId.isBlank()) {
             return Collections.emptyList();
         }
+        return readVideos(categoryId.trim(), query);
+    }
+
+    public synchronized List<ArchivedVideo> getAllVideos() {
+        return readVideos(null, "");
+    }
+
+    private List<ArchivedVideo> readVideos(String categoryId, String query) {
         List<ArchivedVideo> list = new ArrayList<>();
-        String lowerQuery = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         SQLiteDatabase db = getReadableDatabase();
         try (Cursor c = db.query(
                 TABLE_VIDEOS,
                 new String[]{"id", "category_id", "source_json", "matched_keyword", "archived_at"},
-                "category_id = ?",
-                new String[]{categoryId.trim()},
+                categoryId == null ? null : "category_id = ?",
+                categoryId == null ? null : new String[]{categoryId},
                 null, null,
                 "archived_at DESC")) {
             while (c.moveToNext()) {
@@ -285,15 +292,7 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
                 if (video == null || video.source == null) {
                     continue;
                 }
-                if (!lowerQuery.isEmpty()) {
-                    String title = video.source.title == null ? "" : video.source.title.toLowerCase(Locale.ROOT);
-                    String host = video.source.hostSummary().toLowerCase(Locale.ROOT);
-                    String kw = video.matchedKeyword.toLowerCase(Locale.ROOT);
-                    if (!title.contains(lowerQuery) && !host.contains(lowerQuery) && !kw.contains(lowerQuery)) {
-                        continue;
-                    }
-                }
-                list.add(video);
+                if (video.matches(query, "")) list.add(video);
             }
         }
         return list;

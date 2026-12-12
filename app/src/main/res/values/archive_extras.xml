@@ -2,4 +2,10 @@
 <resources>
     <string name="archive_match_preview">「%1$s」匹配到 %2$d 个新视频</string>
     <string name="archive_confirm_selection">存入所选</string>
+    <string name="archive_search_all">全部存档 · 跨分类搜索</string>
+    <string name="archive_all">全部存档</string>
+    <string name="archive_search_all_hint">搜索分类、标题、文件名、关键词或域名</string>
+    <string name="archive_category_and_title">「%1$s」%2$s</string>
+    <string name="archive_count_title">%1$s (%2$d)</string>
+    <string name="archive_filter_title">%1$s (%2$d/%3$d)</string>
 </resources>

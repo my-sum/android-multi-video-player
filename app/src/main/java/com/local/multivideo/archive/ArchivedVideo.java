@@ -2,6 +2,7 @@ package com.local.multivideo.archive;
 
 import com.local.multivideo.core.VideoSource;
 
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -21,5 +22,16 @@ public final class ArchivedVideo {
         this.source = source;
         this.matchedKeyword = matchedKeyword == null ? "" : matchedKeyword.trim();
         this.archivedAt = archivedAt > 0L ? archivedAt : System.currentTimeMillis();
+    }
+
+    boolean matches(String query, String categoryName) {
+        if (query == null || query.isBlank()) return true;
+        String key = query.trim().toLowerCase(Locale.ROOT);
+        String file = source.uri.getLastPathSegment();
+        return source.title.toLowerCase(Locale.ROOT).contains(key)
+                || source.hostSummary().toLowerCase(Locale.ROOT).contains(key)
+                || matchedKeyword.toLowerCase(Locale.ROOT).contains(key)
+                || categoryName.toLowerCase(Locale.ROOT).contains(key)
+                || (file != null && file.toLowerCase(Locale.ROOT).contains(key));
     }
 }

@@ -35,6 +35,7 @@ import com.local.multivideo.player.PlaylistStore;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -82,6 +83,10 @@ public final class CategoryArchiveView extends FrameLayout {
     private int safeTop;
     private int safeRight;
     private String openCategoryId;
+    // An empty ID opens the aggregate list. Null always denotes the overview.
+    private static final String ALL_CATEGORIES = "";
+    private final Map<String, String> categoryNames = new LinkedHashMap<>();
+    private List<ArchivedVideo> detailVideos = List.of();
 
     // Overview page
     private LinearLayout overviewPage;
@@ -94,6 +99,7 @@ public final class CategoryArchiveView extends FrameLayout {
     private LinearLayout detailHeader;
     private TextView detailHeaderTitle;
     private Button detailAddAllBtn;
+    private Button editRuleBtn;
     private LinearLayout detailRuleStrip;
     private TextView detailRuleText;
     private LinearLayout detailSearchWrap;
@@ -165,12 +171,7 @@ public final class CategoryArchiveView extends FrameLayout {
 
     public void refresh() {
         if (openCategoryId != null) {
-            VideoCategory current = archiveStore.findCategoryById(openCategoryId);
-            if (current == null) {
-                showOverview();
-            } else {
-                refreshDetailPage(current);
-            }
+            refreshDetailIfVisible();
         } else {
             refreshOverviewPage();
         }
@@ -179,8 +180,10 @@ public final class CategoryArchiveView extends FrameLayout {
     private void refreshDetailIfVisible() {
         if (openCategoryId != null && detailPage.getVisibility() == VISIBLE) {
             VideoCategory current = archiveStore.findCategoryById(openCategoryId);
-            if (current != null) {
+            if (current != null || ALL_CATEGORIES.equals(openCategoryId)) {
                 refreshDetailPage(current);
+            } else {
+                showOverview();
             }
         }
     }
@@ -188,6 +191,9 @@ public final class CategoryArchiveView extends FrameLayout {
     private void showOverview() {
         hideKeyboard(detailSearchInput);
         openCategoryId = null;
+        detailVideos = List.of();
+        visibleVideos.clear();
+        detailAdapter.notifyDataSetChanged();
         overviewPage.setVisibility(VISIBLE);
         detailPage.setVisibility(GONE);
         refreshOverviewPage();
@@ -195,11 +201,11 @@ public final class CategoryArchiveView extends FrameLayout {
 
     private void openCategoryDetail(String categoryId) {
         VideoCategory category = archiveStore.findCategoryById(categoryId);
-        if (category == null) {
+        if (category == null && !ALL_CATEGORIES.equals(categoryId)) {
             showOverview();
             return;
         }
-        openCategoryId = category.id;
+        openCategoryId = categoryId;
         overviewPage.setVisibility(GONE);
         detailPage.setVisibility(VISIBLE);
         if (detailSearchInput != null) {
@@ -266,7 +272,8 @@ public final class CategoryArchiveView extends FrameLayout {
         categoriesContainer.removeAllViews();
         List<VideoCategory> categories = archiveStore.getCategories();
         Map<String, Integer> counts = archiveStore.getCategoryCounts();
-        overviewHeaderTitle.setText(context.getString(R.string.archive_title) + " (" + categories.size() + ")");
+        overviewHeaderTitle.setText(context.getString(R.string.archive_count_title,
+                context.getString(R.string.archive_title), categories.size()));
 
         if (categories.isEmpty()) {
             LinearLayout emptyCard = column(context);
@@ -290,6 +297,11 @@ public final class CategoryArchiveView extends FrameLayout {
             return;
         }
 
+        Button all = button(context, R.string.archive_search_all, false);
+        all.setOnClickListener(v -> openCategoryDetail(ALL_CATEGORIES));
+        LinearLayout.LayoutParams allLp = new LinearLayout.LayoutParams(MATCH, dp(context, 42));
+        allLp.bottomMargin = dp(context, 10);
+        categoriesContainer.addView(all, allLp);
         for (int i = 0; i < categories.size(); i++) {
             VideoCategory cat = categories.get(i);
             int videoCount = counts.getOrDefault(cat.id, 0);
@@ -411,7 +423,7 @@ public final class CategoryArchiveView extends FrameLayout {
         detailHeaderTitle.setEllipsize(TextUtils.TruncateAt.END);
         detailHeader.addView(detailHeaderTitle, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
-        Button editRuleBtn = button(context, R.string.archive_edit_category, false);
+        editRuleBtn = button(context, R.string.archive_edit_category, false);
         editRuleBtn.setTextSize(11);
         editRuleBtn.setPadding(dp(context, 10), 0, dp(context, 10), 0);
         editRuleBtn.setOnClickListener(v -> {
@@ -480,10 +492,7 @@ public final class CategoryArchiveView extends FrameLayout {
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override
             public void afterTextChanged(Editable s) {
-                VideoCategory current = archiveStore.findCategoryById(openCategoryId);
-                if (current != null) {
-                    refreshDetailPage(current);
-                }
+                if (openCategoryId != null) applyDetailFilter();
             }
         });
         searchBar.addView(detailSearchInput, new LinearLayout.LayoutParams(0, dp(context, 40), 1f));
@@ -614,7 +623,10 @@ public final class CategoryArchiveView extends FrameLayout {
 
                 ArchivedVideo item = getItem(position);
                 VideoSource source = item.source;
-                holder.title.setText(source.title);
+                holder.title.setText(ALL_CATEGORIES.equals(openCategoryId)
+                        ? context.getString(R.string.archive_category_and_title,
+                                categoryNames.getOrDefault(item.categoryId, ""), source.title)
+                        : source.title);
                 holder.formatPill.setText(source.formatBadge());
 
                 if (!item.matchedKeyword.isEmpty()) {
@@ -659,29 +671,38 @@ public final class CategoryArchiveView extends FrameLayout {
     }
 
     private void refreshDetailPage(VideoCategory category) {
-        String query = detailSearchInput != null ? detailSearchInput.getText().toString().trim() : "";
+        boolean all = ALL_CATEGORIES.equals(openCategoryId);
+        editRuleBtn.setVisibility(all ? GONE : VISIBLE);
+        detailRuleStrip.setVisibility(all ? GONE : VISIBLE);
+        if (!all) detailRuleText.setText(formatCategoryRuleSummary(category));
+        detailSearchInput.setHint(all ? R.string.archive_search_all_hint : R.string.archive_search_hint);
+        categoryNames.clear();
+        for (VideoCategory c : archiveStore.getCategories()) categoryNames.put(c.id, c.name);
+        detailVideos = all ? archiveStore.getAllVideos() : archiveStore.getVideosInCategory(category.id, "");
+        applyDetailFilter();
+    }
+
+    private void applyDetailFilter() {
+        String query = detailSearchInput.getText().toString().trim();
         detailSearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
-
-        List<ArchivedVideo> allInCat = archiveStore.getVideosInCategory(category.id, "");
-        List<ArchivedVideo> matched = query.isEmpty()
-                ? allInCat
-                : archiveStore.getVideosInCategory(category.id, query);
-
+        boolean all = ALL_CATEGORIES.equals(openCategoryId);
         visibleVideos.clear();
-        visibleVideos.addAll(matched);
+        for (ArchivedVideo video : detailVideos) {
+            String categoryName = all ? categoryNames.getOrDefault(video.categoryId, "") : "";
+            if (video.matches(query, categoryName)) visibleVideos.add(video);
+        }
         detailAdapter.notifyDataSetChanged();
-
+        String title = all ? context.getString(R.string.archive_all)
+                : categoryNames.getOrDefault(openCategoryId, "");
         detailHeaderTitle.setText(query.isEmpty()
-                ? category.name + " (" + allInCat.size() + ")"
-                : category.name + " (" + matched.size() + "/" + allInCat.size() + ")");
-        detailRuleText.setText(formatCategoryRuleSummary(category));
-        detailAddAllBtn.setVisibility(matched.isEmpty() ? GONE : VISIBLE);
-        detailSearchWrap.setVisibility(allInCat.isEmpty() ? GONE : VISIBLE);
-
-        if (matched.isEmpty()) {
+                ? context.getString(R.string.archive_count_title, title, detailVideos.size())
+                : context.getString(R.string.archive_filter_title, title, visibleVideos.size(), detailVideos.size()));
+        detailAddAllBtn.setVisibility(visibleVideos.isEmpty() ? GONE : VISIBLE);
+        detailSearchWrap.setVisibility(detailVideos.isEmpty() ? GONE : VISIBLE);
+        if (visibleVideos.isEmpty()) {
             detailListView.setVisibility(GONE);
             detailEmptyView.setVisibility(VISIBLE);
-            detailEmptyView.setText(allInCat.isEmpty() ? R.string.archive_detail_empty : R.string.archive_detail_no_match);
+            detailEmptyView.setText(detailVideos.isEmpty() ? R.string.archive_detail_empty : R.string.archive_detail_no_match);
         } else {
             detailListView.setVisibility(VISIBLE);
             detailEmptyView.setVisibility(GONE);
