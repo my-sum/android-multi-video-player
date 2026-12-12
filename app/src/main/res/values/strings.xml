@@ -219,8 +219,10 @@
     <string name="overlay_kept_toast">已保留 %1$d 个视频（播放列表共 %2$d 个）</string>
     <string name="cannot_network">网络连接失败，请检查网络</string>
     <string name="cannot_http_denied">视频链接已失效或拒绝访问</string>
-    <string name="refreshing_expired_link">链接已过期，正在自动刷新…</string>
-    <string name="link_refresh_failed">链接已失效，请点重试或打开原网页</string>
+    <string name="refreshing_expired_link">链接已失效，正在后台按原网址找回…</string>
+    <string name="refreshing_expired_link_deep">正在后台轻量解析原网页…</string>
+    <string name="link_refresh_failed">后台未能找回链接，可重试或打开原网页</string>
+    <string name="retry_refresh_background">后台重试</string>
     <string name="open_source_page">打开原网页</string>
     <string name="display_settings">显示</string>
     <string name="section_display">界面显示</string>
@@ -335,11 +337,10 @@
     <string name="discovery_metric_value">%1$d/%2$d</string>
     <string name="discovery_seeds_total">共 %1$d 个初始母网页（策略：HTTP HTML）</string>
     <string name="settings_bookmarks_total">快捷书签 (%1$d)</string>
-    <string name="expand_small_video">放大 %1$s，双击还原</string>
     <string name="pane_limit">同屏路数</string>
     <string name="pane_limit_value">%1$d 路</string>
     <string name="pane_limit_action">同屏路数 · %1$d 路</string>
-    <string name="pane_limit_hint">可输入 %1$d–%2$d 路，默认 %3$d 路。路数越多，解码和内存占用越高。出现卡顿或黑屏时请减少路数。小窗轻点放大，双击还原。</string>
+    <string name="pane_limit_hint">可输入 %1$d–%2$d 路，默认 %3$d 路。路数越多，解码和内存占用越高。出现卡顿或黑屏时请减少路数。小窗轻点唤出控件，双击放大或还原。</string>
     <string name="limit_minus">−</string>
     <string name="limit_plus">+</string>
     <string name="limit_lower">减少一路</string>

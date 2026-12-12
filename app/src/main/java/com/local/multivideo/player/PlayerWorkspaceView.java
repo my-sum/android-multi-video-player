@@ -205,7 +205,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         discoveryConfigStore.addListener(discoveryConfigListener);
         interestProfileStore = InterestProfileStore.get(context);
         categoryArchiveStore = CategoryArchiveStore.get(context);
-        linkRefresher = new VideoLinkRefresher(context);
+        linkRefresher = VideoLinkRefresher.getShared(context);
         playbackTools = new PlaybackTools(context, panes);
         history = new WatchHistory(context);
         library = new CanvasLibrary(context, panes, this::openSavedCanvas);
@@ -291,9 +291,15 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         replaceCanvas(state);
     }
 
+    private void cancelPaneRefreshes() {
+        for (VideoPane pane : panes) {
+            linkRefresher.cancelForTag(pane);
+        }
+    }
+
     private void replaceCanvas(Bundle state) {
         closeSidebar();
-        linkRefresher.cancelAll();
+        cancelPaneRefreshes();
         for (VideoPane pane : panes) {
             history.record(pane);
             pane.stop();
@@ -401,7 +407,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         for (VideoPane pane : panes) {
             pane.stop();
         }
-        linkRefresher.cancelAll();
+        cancelPaneRefreshes();
         abandonAudioFocus();
     }
 
@@ -412,7 +418,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     public void onHostDestroy() {
-        linkRefresher.destroy();
+        cancelPaneRefreshes();
         playlistStore.removeListener(playlistListener);
         VideoCacheStore.get(context).removeListener(cacheListener);
         discoveryStore.removeListener(discoveryListener);
@@ -1293,13 +1299,25 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     @Override
-    public void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry) {
+    public void onRequestSourceRefresh(
+            VideoPane pane,
+            VideoSource expiredSource,
+            boolean manualRetry,
+            java.util.Set<String> excludedUrls) {
         if (pane == null || expiredSource == null || !panes.contains(pane)) {
             return;
         }
         final String sourceId = expiredSource.id;
         final Uri oldUri = expiredSource.uri;
-        linkRefresher.refresh(pane, expiredSource, new VideoLinkRefresher.Callback() {
+        linkRefresher.refresh(pane, expiredSource, false, excludedUrls, new VideoLinkRefresher.Callback() {
+            @Override
+            public void onStageChanged(VideoLinkRefresher.Stage stage) {
+                if (panes.contains(pane) && sourceId.equals(pane.getSource().id)
+                        && oldUri.equals(pane.getUri())) {
+                    pane.onSourceRefreshStageChanged(stage == VideoLinkRefresher.Stage.LIGHT_JS);
+                }
+            }
+
             @Override
             public void onRefreshed(VideoSource refreshedSource) {
                 if (panes.contains(pane) && sourceId.equals(pane.getSource().id)

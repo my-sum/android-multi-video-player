@@ -68,7 +68,7 @@ public final class BackgroundCacheService extends Service {
     private static final int READ_TIMEOUT_MS = 25_000;
     private static final int MAX_REDIRECTS = 6;
     private static final long MIN_FREE_SPACE_BYTES = 200L * 1024L * 1024L;
-    private static final long REFRESH_WAIT_SECONDS = 12L;
+    private static final long REFRESH_WAIT_SECONDS = 15L;
 
     private static volatile BackgroundCacheService runningInstance;
 
@@ -311,6 +311,23 @@ public final class BackgroundCacheService extends Service {
             } catch (SkipCacheException e) {
                 cacheStore.markStatus(cacheKey, VideoCacheEntry.Status.SKIPPED, e.getMessage());
                 return;
+            } catch (ExpiredStreamException e) {
+                if (!refreshedOnce && currentSource.canRefreshFromPage() && !cancelled.get()) {
+                    refreshedOnce = true;
+                    VideoSource fresh = tryRefreshExpiredLink(currentSource);
+                    if (fresh != null && fresh.uri != null) {
+                        VideoLinkRefresher.persistRefresh(this, currentSource, fresh);
+                        cacheStore.updateSourceMetadata(cacheKey, fresh);
+                        currentSource = fresh;
+                        continue;
+                    }
+                }
+                String reason = e.getMessage() == null || e.getMessage().isBlank()
+                        ? "视频链接已失效" : e.getMessage();
+                cacheStore.markStatus(cacheKey, VideoCacheEntry.Status.FAILED, reason);
+                DiscoveryTasks.log(this, "缓存", "缓存失败：" + reason, currentSource.pageUrl, null, currentSource, true);
+                batchFailed.incrementAndGet();
+                return;
             } catch (HttpErrorException e) {
                 if (!refreshedOnce && e.isLikelyExpired() && currentSource.canRefreshFromPage() && !cancelled.get()) {
                     refreshedOnce = true;
@@ -388,6 +405,9 @@ public final class BackgroundCacheService extends Service {
                 downloadHls(cacheKey, hlsSource, allowCellular, cancelled);
                 return;
             }
+            if (isLikelyHtmlOrJsonContentType(contentType)) {
+                throw new ExpiredStreamException("链接返回非视频页面（可能已失效）");
+            }
 
             boolean append = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0);
             if (!append) {
@@ -449,15 +469,21 @@ public final class BackgroundCacheService extends Service {
         FetchTextResult first = fetchText(source.uri.toString(), headers);
         String mediaUrl = first.finalUrl;
         String mediaText = first.body;
+        if (mediaText == null || !mediaText.contains("#EXTM3U")) {
+            throw new ExpiredStreamException("HLS 列表内容无效（链接可能已失效）");
+        }
 
         if (HlsPlaylistParser.isMasterPlaylist(mediaText)) {
             String variantUrl = HlsPlaylistParser.selectBestVariantUrl(mediaText, mediaUrl);
             if (variantUrl == null || variantUrl.isBlank()) {
-                throw new IOException("未找到可用的 HLS 清晰度流");
+                throw new ExpiredStreamException("未找到可用的 HLS 清晰度流（链接可能已失效）");
             }
             FetchTextResult variant = fetchText(variantUrl, headers);
             mediaUrl = variant.finalUrl;
             mediaText = variant.body;
+            if (mediaText == null || !mediaText.contains("#EXTM3U")) {
+                throw new ExpiredStreamException("HLS 清晰度列表无效（链接可能已失效）");
+            }
         }
 
         HlsPlaylistParser.ParsedMediaPlaylist parsed =
@@ -466,7 +492,7 @@ public final class BackgroundCacheService extends Service {
             throw new SkipCacheException("直播流不支持离线缓存");
         }
         if (parsed.resources.isEmpty()) {
-            throw new IOException("HLS 播放列表无有效分片");
+            throw new ExpiredStreamException("HLS 播放列表无有效分片（链接可能已失效）");
         }
 
         File hlsDir = new File(cacheStore.getCacheDir(), cacheKey);
@@ -674,30 +700,42 @@ public final class BackgroundCacheService extends Service {
         throw new IOException("重定向次数过多");
     }
 
+    private static boolean isLikelyHtmlOrJsonContentType(String contentType) {
+        if (contentType == null || contentType.isBlank()) {
+            return false;
+        }
+        String lower = contentType.toLowerCase(Locale.ROOT);
+        return lower.contains("text/html")
+                || lower.contains("application/xhtml")
+                || lower.contains("application/json")
+                || lower.contains("text/xml")
+                || lower.contains("application/xml");
+    }
+
     private VideoSource tryRefreshExpiredLink(VideoSource expired) {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicReference<VideoSource> result = new AtomicReference<>();
-        mainHandler.post(() -> {
-            VideoLinkRefresher refresher = new VideoLinkRefresher(getApplicationContext());
-            refresher.refresh(this, expired, new VideoLinkRefresher.Callback() {
-                @Override
-                public void onRefreshed(VideoSource refreshedSource) {
-                    result.set(refreshedSource);
-                    refresher.destroy();
-                    latch.countDown();
-                }
+        Object refreshTag = new Object();
+        VideoLinkRefresher refresher = VideoLinkRefresher.getShared(getApplicationContext());
+        refresher.refresh(refreshTag, expired, new VideoLinkRefresher.Callback() {
+            @Override
+            public void onRefreshed(VideoSource refreshedSource) {
+                result.set(refreshedSource);
+                latch.countDown();
+            }
 
-                @Override
-                public void onRefreshFailed() {
-                    refresher.destroy();
-                    latch.countDown();
-                }
-            });
+            @Override
+            public void onRefreshFailed() {
+                latch.countDown();
+            }
         });
         try {
-            latch.await(REFRESH_WAIT_SECONDS, TimeUnit.SECONDS);
+            if (!latch.await(REFRESH_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                refresher.cancelForTag(refreshTag);
+            }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
+            refresher.cancelForTag(refreshTag);
         }
         return result.get();
     }
@@ -848,6 +886,12 @@ public final class BackgroundCacheService extends Service {
         }
     }
 
+    private static final class ExpiredStreamException extends Exception {
+        ExpiredStreamException(String message) {
+            super(message);
+        }
+    }
+
     private static final class HttpErrorException extends Exception {
         final int statusCode;
 
@@ -857,7 +901,15 @@ public final class BackgroundCacheService extends Service {
         }
 
         boolean isLikelyExpired() {
-            return statusCode == 401 || statusCode == 403 || statusCode == 404 || statusCode == 410;
+            return statusCode == 400
+                    || statusCode == 401
+                    || statusCode == 403
+                    || statusCode == 404
+                    || statusCode == 410
+                    || statusCode == 412
+                    || statusCode == 451
+                    || statusCode == 502
+                    || statusCode == 503;
         }
     }
 }

@@ -5,62 +5,105 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
+import com.local.multivideo.archive.CategoryArchiveStore;
 import com.local.multivideo.cache.VideoCacheManager;
 import com.local.multivideo.core.VideoSource;
-import com.local.multivideo.archive.CategoryArchiveStore;
 import com.local.multivideo.discovery.DiscoveryStore;
 import com.local.multivideo.discovery.UrlNormalizer;
 import com.local.multivideo.player.PlaylistStore;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Serialized, deduplicated link refresher backed by {@link PageVideoSniffer}.
- * When multiple playback panes encounter expired CDN URLs after an app restart,
- * this class queues their {@code pageUrl} re-sniffing requests cleanly without
- * cancelling one another.
+ * App-wide serialized, deduplicated, HTTP-first background link refresher.
+ *
+ * <p>Uses the saved main webpage URL ({@code pageUrl}) to recover expired video links smoothly:
+ * <ol>
+ *   <li>{@link Stage#HTTP}: pure background-thread HTTP + HTML/JSON/iframe extraction
+ *       (zero UI thread work, zero WebView overhead).</li>
+ *   <li>{@link Stage#LIGHT_JS}: single shared, resource-blocked, 360×640 offscreen WebView
+ *       fallback only when Stage 1 finds no matching stream, immediately paused when idle.</li>
+ * </ol>
+ * Sharing one singleton instance across the player, cache service, and task retry prevents
+ * multiple concurrent hidden WebViews from competing on the main thread.</p>
  */
 public final class VideoLinkRefresher {
+    public enum Stage {
+        HTTP,
+        LIGHT_JS
+    }
+
     public interface Callback {
         void onRefreshed(VideoSource refreshedSource);
         void onRefreshFailed();
+        default void onStageChanged(Stage stage) {}
+    }
+
+    private static final String DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private static volatile VideoLinkRefresher sharedInstance;
+
+    public static VideoLinkRefresher getShared(Context context) {
+        VideoLinkRefresher existing = sharedInstance;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (VideoLinkRefresher.class) {
+            if (sharedInstance == null) {
+                sharedInstance = new VideoLinkRefresher(context.getApplicationContext());
+            }
+            return sharedInstance;
+        }
     }
 
     private static final class PendingJob {
         final String pageUrl;
         final VideoSource sampleSource;
         final List<Waiter> waiters = new ArrayList<>();
+        boolean skipHttpStage;
 
-        PendingJob(String pageUrl, VideoSource sampleSource) {
+        PendingJob(String pageUrl, VideoSource sampleSource, boolean skipHttpStage) {
             this.pageUrl = pageUrl;
             this.sampleSource = sampleSource;
+            this.skipHttpStage = skipHttpStage;
         }
     }
 
     private static final class Waiter {
         final Object tag;
         final VideoSource originalSource;
+        final Set<String> excludedUrls;
         final Callback callback;
 
-        Waiter(Object tag, VideoSource originalSource, Callback callback) {
+        Waiter(Object tag, VideoSource originalSource, Set<String> excludedUrls, Callback callback) {
             this.tag = tag;
             this.originalSource = originalSource;
+            this.excludedUrls = excludedUrls == null ? Collections.emptySet() : new LinkedHashSet<>(excludedUrls);
             this.callback = callback;
         }
     }
 
     private final Context appContext;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService httpExecutor = Executors.newSingleThreadExecutor();
     private final Deque<PendingJob> queue = new ArrayDeque<>();
     private final Map<String, PendingJob> jobsByPageUrl = new LinkedHashMap<>();
 
     private PageVideoSniffer sniffer;
     private PendingJob activeJob;
+    private long activeJobGeneration;
     private boolean destroyed;
 
     public VideoLinkRefresher(Context context) {
@@ -68,6 +111,15 @@ public final class VideoLinkRefresher {
     }
 
     public void refresh(Object tag, VideoSource expiredSource, Callback callback) {
+        refresh(tag, expiredSource, false, Collections.emptySet(), callback);
+    }
+
+    public void refresh(
+            Object tag,
+            VideoSource expiredSource,
+            boolean preferJsFallback,
+            Set<String> excludedUrls,
+            Callback callback) {
         if (callback == null) {
             return;
         }
@@ -80,7 +132,7 @@ public final class VideoLinkRefresher {
             mainHandler.post(callback::onRefreshFailed);
             return;
         }
-        runOnMain(() -> enqueueLocked(tag, expiredSource, pageUrl, callback));
+        runOnMain(() -> enqueueLocked(tag, expiredSource, pageUrl, preferJsFallback, excludedUrls, callback));
     }
 
     public void cancelForTag(Object tag) {
@@ -93,6 +145,7 @@ public final class VideoLinkRefresher {
                 if (activeJob.waiters.isEmpty()) {
                     jobsByPageUrl.remove(activeJob.pageUrl);
                     activeJob = null;
+                    activeJobGeneration++;
                     if (sniffer != null) {
                         sniffer.cancel();
                     }
@@ -116,6 +169,7 @@ public final class VideoLinkRefresher {
     public void cancelAll() {
         runOnMain(() -> {
             activeJob = null;
+            activeJobGeneration++;
             queue.clear();
             jobsByPageUrl.clear();
             if (sniffer != null) {
@@ -125,19 +179,31 @@ public final class VideoLinkRefresher {
     }
 
     public void destroy() {
+        if (this == sharedInstance) {
+            cancelAll();
+            return;
+        }
         runOnMain(() -> {
             destroyed = true;
             activeJob = null;
+            activeJobGeneration++;
             queue.clear();
             jobsByPageUrl.clear();
             if (sniffer != null) {
                 sniffer.destroy();
                 sniffer = null;
             }
+            httpExecutor.shutdownNow();
         });
     }
 
-    private void enqueueLocked(Object tag, VideoSource expiredSource, String pageUrl, Callback callback) {
+    private void enqueueLocked(
+            Object tag,
+            VideoSource expiredSource,
+            String pageUrl,
+            boolean preferJsFallback,
+            Set<String> excludedUrls,
+            Callback callback) {
         if (destroyed) {
             callback.onRefreshFailed();
             return;
@@ -145,11 +211,11 @@ public final class VideoLinkRefresher {
         PendingJob existing = jobsByPageUrl.get(pageUrl);
         if (existing != null) {
             existing.waiters.removeIf(w -> w.tag == tag);
-            existing.waiters.add(new Waiter(tag, expiredSource, callback));
+            existing.waiters.add(new Waiter(tag, expiredSource, excludedUrls, callback));
             return;
         }
-        PendingJob job = new PendingJob(pageUrl, expiredSource);
-        job.waiters.add(new Waiter(tag, expiredSource, callback));
+        PendingJob job = new PendingJob(pageUrl, expiredSource, preferJsFallback);
+        job.waiters.add(new Waiter(tag, expiredSource, excludedUrls, callback));
         jobsByPageUrl.put(pageUrl, job);
         queue.addLast(job);
         pumpNext();
@@ -169,62 +235,140 @@ public final class VideoLinkRefresher {
             return;
         }
         activeJob = next;
+        long gen = ++activeJobGeneration;
+        if (next.skipHttpStage) {
+            runLightJsStage(next, gen);
+        } else {
+            runHttpStage(next, gen);
+        }
+    }
+
+    /**
+     * Stage 1: Pure background-thread HTTP fetch & extraction using saved main pageUrl.
+     * Zero UI thread work, zero WebView startup.
+     */
+    private void runHttpStage(PendingJob job, long generation) {
+        if (destroyed || activeJob != job || generation != activeJobGeneration) {
+            return;
+        }
+        for (Waiter waiter : new ArrayList<>(job.waiters)) {
+            waiter.callback.onStageChanged(Stage.HTTP);
+        }
+        Map<String, String> headers = buildPageRequestHeaders(appContext, job.sampleSource);
+        String fallbackUa = resolveDefaultUa(headers);
+        httpExecutor.execute(() -> {
+            List<VideoSource> hits = HttpPageVideoExtractor.extractFromPageUrl(
+                    job.pageUrl, job.sampleSource.title, headers, fallbackUa);
+            mainHandler.post(() -> {
+                if (destroyed || activeJob != job || generation != activeJobGeneration) {
+                    return;
+                }
+                handleStageCompleted(job, generation, Stage.HTTP, hits, false);
+            });
+        });
+    }
+
+    /**
+     * Stage 2: Lightweight, resource-blocked offscreen WebView fallback for JS-only sites.
+     */
+    private void runLightJsStage(PendingJob job, long generation) {
+        if (destroyed || activeJob != job || generation != activeJobGeneration) {
+            return;
+        }
+        for (Waiter waiter : new ArrayList<>(job.waiters)) {
+            waiter.callback.onStageChanged(Stage.LIGHT_JS);
+        }
         if (sniffer == null) {
             sniffer = new PageVideoSniffer(appContext);
         }
-        Map<String, String> sniffHeaders = buildPageRequestHeaders(next.sampleSource);
-        sniffer.sniff(next.pageUrl, next.sampleSource.title, sniffHeaders, new PageVideoSniffer.Listener() {
+        Map<String, String> headers = buildPageRequestHeaders(appContext, job.sampleSource);
+        sniffer.sniffWebViewOnly(job.pageUrl, job.sampleSource.title, headers, new PageVideoSniffer.Listener() {
             @Override
             public void onHitsUpdated(List<VideoSource> hits) {
-                // Wait until settle/completion to pick the best fresh stream.
+                // Wait for settle/completion.
             }
 
             @Override
             public void onCompleted(List<VideoSource> hits, boolean timedOut) {
-                finishJob(next, hits);
+                if (destroyed || activeJob != job || generation != activeJobGeneration) {
+                    return;
+                }
+                handleStageCompleted(job, generation, Stage.LIGHT_JS, hits, true);
             }
         });
     }
 
-    private void finishJob(PendingJob job, List<VideoSource> hits) {
+    private void handleStageCompleted(
+            PendingJob job,
+            long generation,
+            Stage stage,
+            List<VideoSource> hits,
+            boolean fromWebViewStage) {
+        List<Waiter> unresolved = new ArrayList<>();
+        List<Waiter> snapshot = new ArrayList<>(job.waiters);
+        for (Waiter waiter : snapshot) {
+            VideoSource best = pickBestCandidate(
+                    waiter.originalSource,
+                    hits,
+                    waiter.excludedUrls,
+                    fromWebViewStage ? sniffer : null);
+            if (best != null) {
+                job.waiters.remove(waiter);
+                waiter.callback.onRefreshed(waiter.originalSource.withRefreshedStream(best));
+            } else {
+                unresolved.add(waiter);
+            }
+        }
+
+        // If pure-HTTP couldn't resolve all waiters, fall back to lightweight JS sniffer.
+        if (stage == Stage.HTTP && !unresolved.isEmpty() && !job.waiters.isEmpty()) {
+            runLightJsStage(job, generation);
+            return;
+        }
+
         if (activeJob == job) {
             activeJob = null;
         }
         jobsByPageUrl.remove(job.pageUrl);
-        List<Waiter> waiters = new ArrayList<>(job.waiters);
+        List<Waiter> failedWaiters = new ArrayList<>(job.waiters);
         job.waiters.clear();
-
-        if (!destroyed) {
-            for (Waiter waiter : waiters) {
-                VideoSource best = pickBestCandidate(waiter.originalSource, hits);
-                if (best != null) {
-                    waiter.callback.onRefreshed(waiter.originalSource.withRefreshedStream(best));
-                } else {
-                    waiter.callback.onRefreshFailed();
-                }
-            }
-            pumpNext();
+        for (Waiter waiter : failedWaiters) {
+            waiter.callback.onRefreshFailed();
         }
+        pumpNext();
     }
 
-    private static Map<String, String> buildPageRequestHeaders(VideoSource source) {
+    private static Map<String, String> buildPageRequestHeaders(Context appContext, VideoSource source) {
         Map<String, String> headers = new LinkedHashMap<>();
-        if (source == null || source.headers.isEmpty()) {
-            return headers;
-        }
-        for (Map.Entry<String, String> entry : source.headers.entrySet()) {
-            if ("User-Agent".equalsIgnoreCase(entry.getKey())
-                    && entry.getValue() != null && !entry.getValue().isBlank()) {
-                headers.put("User-Agent", entry.getValue());
-                break;
+        if (source != null && !source.headers.isEmpty()) {
+            for (Map.Entry<String, String> entry : source.headers.entrySet()) {
+                if ("User-Agent".equalsIgnoreCase(entry.getKey())
+                        && entry.getValue() != null && !entry.getValue().isBlank()) {
+                    headers.put("User-Agent", entry.getValue());
+                    return headers;
+                }
             }
+        }
+        try {
+            boolean desktopUa = appContext
+                    .getSharedPreferences("browser_workspace_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("desktop_ua", false);
+            if (desktopUa) {
+                headers.put("User-Agent", DESKTOP_UA);
+            }
+        } catch (Exception ignored) {
         }
         return headers;
     }
 
+    private static String resolveDefaultUa(Map<String, String> headers) {
+        String ua = headers.get("User-Agent");
+        return (ua != null && !ua.isBlank()) ? ua : VideoSniffer.cleanMobileUserAgent(null);
+    }
+
     public static void persistRefresh(Context context, VideoSource original, VideoSource updated) {
-        if (original == null || updated == null || !original.id.equals(updated.id)
-                || !fingerprint(original).equals(fingerprint(updated))) {
+        if (context == null || original == null || updated == null || updated.uri == null
+                || !original.id.equals(updated.id)) {
             return;
         }
         PlaylistStore.get(context).updateSource(original.id, original.uri, updated);
@@ -237,18 +381,51 @@ public final class VideoLinkRefresher {
         return UrlNormalizer.normalizeMediaFingerprint(source.uri.toString());
     }
 
-    // Never substitute the first same-format hit. A page may host unrelated streams.
-    private static VideoSource pickBestCandidate(VideoSource original, List<VideoSource> hits) {
-        if (original == null || hits == null || hits.isEmpty()) return null;
-        List<String> keys = new ArrayList<>();
-        for (VideoSource hit : hits) {
-            keys.add(hit == null || hit.uri == null || !hit.isNetwork() ? "" : fingerprint(hit));
+    private static String formatFamilyOf(VideoSource source) {
+        if (source == null) {
+            return "OTHER";
         }
-        int index = RefreshMatch.unique(fingerprint(original), keys);
-        if (index < 0) return null;
-        VideoSource match = hits.get(index);
-        // A retry without a new address or credentials will repeat the same error.
-        return match.uri.equals(original.uri) && match.headers.equals(original.headers) ? null : match;
+        String badge = source.formatBadge();
+        if (badge == null) {
+            return "OTHER";
+        }
+        return switch (badge.toUpperCase(Locale.ROOT)) {
+            case "HLS", "DASH", "MP4", "WEBM", "MKV" -> badge.toUpperCase(Locale.ROOT);
+            default -> "OTHER";
+        };
+    }
+
+    private static VideoSource pickBestCandidate(
+            VideoSource original,
+            List<VideoSource> hits,
+            Set<String> excludedUrls,
+            PageVideoSniffer activeSniffer) {
+        if (original == null || original.uri == null || hits == null || hits.isEmpty()) {
+            return null;
+        }
+        RefreshMatch.Candidate origCand = new RefreshMatch.Candidate(
+                original.uri.toString(),
+                fingerprint(original),
+                formatFamilyOf(original),
+                true,
+                true);
+        List<RefreshMatch.Candidate> candidates = new ArrayList<>(hits.size());
+        for (VideoSource hit : hits) {
+            if (hit == null || hit.uri == null || !hit.isNetwork()) {
+                candidates.add(null);
+                continue;
+            }
+            boolean fromWebView = activeSniffer != null && activeSniffer.isLiveWebViewHit(hit);
+            boolean changed = !hit.uri.equals(original.uri) || !hit.headers.equals(original.headers);
+            candidates.add(new RefreshMatch.Candidate(
+                    hit.uri.toString(),
+                    fingerprint(hit),
+                    formatFamilyOf(hit),
+                    fromWebView,
+                    changed));
+        }
+        int index = RefreshMatch.selectCandidate(origCand, candidates, excludedUrls);
+        return index >= 0 ? hits.get(index) : null;
     }
 
     private void runOnMain(Runnable action) {

@@ -173,11 +173,15 @@ public final class VideoCacheManager {
         }
         Context app = context.getApplicationContext();
         VideoCacheStore store = VideoCacheStore.get(app);
-        String key = VideoCacheKey.keyFor(updated);
-        VideoCacheEntry existing = store.getByKey(key);
+        VideoCacheEntry existing = store.findBySource(updated);
+        if (existing == null && original != null) {
+            existing = store.findBySource(original);
+        }
         if (existing != null) {
-            store.updateSourceMetadata(key, updated);
-            if (existing.isReadyOnDisk()) {
+            store.updateSourceMetadata(existing.cacheKey, updated);
+            if (existing.isReadyOnDisk()
+                    || existing.status == VideoCacheEntry.Status.DOWNLOADING
+                    || existing.status == VideoCacheEntry.Status.QUEUED) {
                 return;
             }
         }

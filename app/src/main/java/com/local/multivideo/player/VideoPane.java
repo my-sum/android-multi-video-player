@@ -4,6 +4,7 @@ import static com.local.multivideo.core.PlayerTheme.*;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -13,6 +14,7 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -40,11 +42,15 @@ import androidx.media3.ui.PlayerView;
 
 import com.local.multivideo.R;
 import com.local.multivideo.cache.VideoCacheStore;
+import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.sniffer.VideoSniffer;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 @UnstableApi
@@ -63,7 +69,7 @@ final class VideoPane {
         void onCornerResizeEnd(VideoPane pane);
         void onToggleMaximize(VideoPane pane);
         void onPaneSelected(VideoPane pane);
-        void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry);
+        void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry, Set<String> excludedUrls);
         void onOpenSourcePage(String pageUrl);
         /** Fired once per source after the player actually starts advancing. */
         default void onActualPlayback(VideoPane pane) {}
@@ -122,6 +128,8 @@ final class VideoPane {
     private final LinearLayout header;
     private final TextView titleView;
     private final LinearLayout controls;
+    private final LinearLayout seekRow;
+    private final LinearLayout actionRow;
     private final FrameLayout floatingClose;
     private final View gestureLayer;
     private final ImageView resizeHandle;
@@ -136,8 +144,11 @@ final class VideoPane {
     private final ImageButton closeButton;
     private final LinearLayout messageBox;
     private final TextView message;
+    private final LinearLayout messageActionsRow;
+    private final TextView retryRefreshButton;
     private final TextView openPageButton;
     private final Runnable hideOverlay = () -> setOverlayVisible(false);
+    private final Runnable retryThumbCapture = () -> capturePreviewFrame(true);
 
     private ExoPlayer player;
     private PlaybackTools tools;
@@ -157,6 +168,7 @@ final class VideoPane {
 
     boolean advancing() { return player != null && player.isPlaying() && !scrubbing; }
     private boolean playbackReported;
+    private boolean thumbCaptured;
     private boolean ended;
     private long knownDuration;
     private Symbol playbackIcon;
@@ -164,8 +176,10 @@ final class VideoPane {
     private boolean playWhenStarted = false;
     private boolean autoRefreshAttempted;
     private boolean refreshingLink;
+    private boolean refreshingDeep;
     private boolean refreshFailed;
     private boolean resumeAfterRefresh;
+    private final Set<String> failedStreamUrls = new LinkedHashSet<>();
     private boolean playingFromCache;
     private boolean bypassCacheOnce;
     private boolean audible = true;
@@ -182,7 +196,23 @@ final class VideoPane {
     private boolean alwaysShowResize;
     private boolean overlayVisible;
     private boolean wideEnoughForTime;
+    private boolean allowResizeHandle = true;
+    private int currentHeaderHeight;
+    private ChromeSpec currentChrome;
     private PopupWindow volumePopup;
+
+    private record ChromeSpec(
+            boolean stackedSeek,
+            int headerHeight,
+            int headerPadStart,
+            int headerPadEnd,
+            int seekHeight,
+            int rowHeight,
+            int buttonWidth,
+            boolean equalButtons,
+            boolean showSwap,
+            boolean allowResize,
+            int resizeSize) {}
 
     @SuppressLint("ClickableViewAccessibility")
     VideoPane(Context context, VideoSource source, boolean compact,
@@ -195,6 +225,7 @@ final class VideoPane {
         this.stageCallbacks = stageCallbacks;
 
         titleHeight = dp(context, compact ? 30 : 34);
+        currentHeaderHeight = titleHeight;
         controlHeight = dp(context, compact ? 34 : 38);
         resizeHandleSize = dp(context, compact ? 28 : 32);
         timeLabelMinWidthPx = dp(context, 250);
@@ -225,12 +256,28 @@ final class VideoPane {
         message.setBackground(shape(context, 0xd812161d, 10, 0x44ffffff));
         messageBox.addView(message, new LinearLayout.LayoutParams(WRAP, WRAP));
 
-        openPageButton = text(context, 12, ON_ACCENT);
+        messageActionsRow = row(context);
+        messageActionsRow.setGravity(Gravity.CENTER);
+        messageActionsRow.setVisibility(View.GONE);
+
+        retryRefreshButton = text(context, 12, ON_ACCENT);
+        retryRefreshButton.setText(R.string.retry_refresh_background);
+        retryRefreshButton.setGravity(Gravity.CENTER);
+        retryRefreshButton.setPadding(dp(context, 12), dp(context, 5), dp(context, 12), dp(context, 5));
+        retryRefreshButton.setBackground(shape(context, ACCENT, 14, 0));
+        retryRefreshButton.setOnClickListener(clicked -> {
+            stageCallbacks.onBringToFront(this);
+            if (!refreshingLink && this.source != null && this.source.canRefreshFromPage()) {
+                beginSourceRefresh(true);
+            }
+        });
+        messageActionsRow.addView(retryRefreshButton, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        openPageButton = text(context, 12, ON_VIDEO);
         openPageButton.setText(R.string.open_source_page);
         openPageButton.setGravity(Gravity.CENTER);
         openPageButton.setPadding(dp(context, 12), dp(context, 5), dp(context, 12), dp(context, 5));
-        openPageButton.setBackground(shape(context, ACCENT, 14, 0));
-        openPageButton.setVisibility(View.GONE);
+        openPageButton.setBackground(shape(context, 0xd81f2633, 14, 0x55ffffff));
         openPageButton.setOnClickListener(clicked -> {
             String page = this.source.pageUrl;
             if (page != null && !page.isBlank()) {
@@ -238,8 +285,12 @@ final class VideoPane {
             }
         });
         LinearLayout.LayoutParams openPageLp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        openPageLp.topMargin = dp(context, 6);
-        messageBox.addView(openPageButton, openPageLp);
+        openPageLp.setMarginStart(dp(context, 8));
+        messageActionsRow.addView(openPageButton, openPageLp);
+
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        actionsLp.topMargin = dp(context, 6);
+        messageBox.addView(messageActionsRow, actionsLp);
 
         FrameLayout.LayoutParams messageLayout = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER);
         messageLayout.setMargins(dp(context, 6), 0, dp(context, 6), 0);
@@ -261,6 +312,7 @@ final class VideoPane {
         toolsButton.setOnClickListener(v -> {
             stageCallbacks.onBringToFront(this);
             tools.show(this);
+            scheduleOverlayHide();
         });
         header.addView(toolsButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
         closeButton = iconButton(context, Symbol.CLOSE, ON_VIDEO);
@@ -276,9 +328,15 @@ final class VideoPane {
         closeLayout.setMarginEnd(dp(context, 4));
         view.addView(floatingClose, closeLayout);
 
-        controls = row(context);
+        controls = column(context);
         controls.setBackground(gradientScrim(false));
-        controls.setPadding(dp(context, 2), dp(context, 2), resizeHandleSize, 0);
+        seekRow = row(context);
+        seekRow.setPadding(dp(context, 2), dp(context, 2), dp(context, 2), 0);
+        seekRow.setVisibility(View.GONE);
+        controls.addView(seekRow, new LinearLayout.LayoutParams(MATCH, dp(context, 18)));
+
+        actionRow = row(context);
+        actionRow.setPadding(dp(context, 2), dp(context, 2), resizeHandleSize, 0);
         playButton = iconButton(context, Symbol.PLAY, ACCENT);
         playButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
@@ -286,7 +344,7 @@ final class VideoPane {
             else setPlaying(!isPlayRequested());
             scheduleOverlayHide();
         });
-        controls.addView(playButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
+        actionRow.addView(playButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
 
         progress = slider(SEEK_STEPS, R.string.seek_video);
         progress.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -318,7 +376,7 @@ final class VideoPane {
                 scheduleOverlayHide();
             }
         });
-        controls.addView(progress, new LinearLayout.LayoutParams(0, MATCH, 1));
+        actionRow.addView(progress, new LinearLayout.LayoutParams(0, MATCH, 1));
 
         timeLabel = text(context, 11, ON_VIDEO);
         timeLabel.setSingleLine();
@@ -326,7 +384,7 @@ final class VideoPane {
         timeLabel.setShadowLayer(3f, 0f, 1f, 0xbb000000);
         timeLabel.setPadding(dp(context, 4), 0, dp(context, 2), 0);
         timeLabel.setVisibility(View.GONE);
-        controls.addView(timeLabel, new LinearLayout.LayoutParams(WRAP, MATCH));
+        actionRow.addView(timeLabel, new LinearLayout.LayoutParams(WRAP, MATCH));
 
         swapButton = iconButton(context, Symbol.PLAYLIST, ON_VIDEO);
         swapButton.setContentDescription(context.getString(R.string.swap_video, source.title));
@@ -335,7 +393,7 @@ final class VideoPane {
             stageCallbacks.onPaneSelected(this);
             scheduleOverlayHide();
         });
-        controls.addView(swapButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
+        actionRow.addView(swapButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
 
         audioButton = iconButton(context, Symbol.SOUND, ACCENT);
         normalAudioBackground = audioButton.getBackground();
@@ -349,8 +407,9 @@ final class VideoPane {
             stageCallbacks.onBringToFront(this);
             showVolumePopup();
         });
-        controls.addView(audioButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
-        view.addView(controls, new FrameLayout.LayoutParams(MATCH, controlHeight, Gravity.BOTTOM));
+        actionRow.addView(audioButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
+        controls.addView(actionRow, new LinearLayout.LayoutParams(MATCH, controlHeight));
+        view.addView(controls, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM));
 
         resizeHandle = new ImageView(context);
         resizeHandle.setScaleType(ImageView.ScaleType.CENTER);
@@ -425,13 +484,17 @@ final class VideoPane {
         this.knownDuration = 0;
         this.ended = false;
         this.playbackReported = false;
+        this.thumbCaptured = false;
+        view.removeCallbacks(retryThumbCapture);
         this.playbackIcon = null;
         this.playWhenStarted = false;
         this.aspectResolved = false;
         this.autoRefreshAttempted = false;
         this.refreshingLink = false;
+        this.refreshingDeep = false;
         this.refreshFailed = false;
         this.resumeAfterRefresh = false;
+        this.failedStreamUrls.clear();
 
         titleView.setText(newSource.title);
         closeButton.setContentDescription(context.getString(R.string.remove_video, newSource.title));
@@ -508,6 +571,7 @@ final class VideoPane {
             thumbnailMode = small;
             setDisplaySettings(showControls, showTitle, alwaysShowResize);
         }
+        updateChromeLayout(pixelW, pixelH);
         boolean shouldShowTime = pixelW >= timeLabelMinWidthPx;
         if (wideEnoughForTime != shouldShowTime) {
             wideEnoughForTime = shouldShowTime;
@@ -579,9 +643,7 @@ final class VideoPane {
                     public boolean onSingleTapConfirmed(MotionEvent e) {
                         if (stageCallbacks.isSidebarOpen()) {
                             stageCallbacks.onPaneSelected(VideoPane.this);
-                        } else if (thumbnailMode) {
-                            stageCallbacks.onToggleMaximize(VideoPane.this);
-                        } else if (!showControls || !showTitle) {
+                        } else if (thumbnailMode || !showControls || !showTitle) {
                             setOverlayVisible(!overlayVisible);
                         } else {
                             stageCallbacks.onPaneSelected(VideoPane.this);
@@ -799,17 +861,159 @@ final class VideoPane {
         this.alwaysShowResize = alwaysShowResize;
 
         detach(closeButton);
-        header.setVisibility(showTitle && !thumbnailMode ? View.VISIBLE : View.GONE);
         if (showTitle) {
-            header.addView(closeButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
+            header.addView(closeButton, new LinearLayout.LayoutParams(currentHeaderHeight, MATCH));
         } else {
             floatingClose.addView(closeButton, new FrameLayout.LayoutParams(MATCH, MATCH));
         }
         setOverlayVisible(false);
     }
 
+    private void updateChromeLayout(int pixelW, int pixelH) {
+        ChromeSpec spec = computeChromeSpec(pixelW, pixelH);
+        if (spec.equals(currentChrome)) {
+            return;
+        }
+        currentChrome = spec;
+        currentHeaderHeight = spec.headerHeight;
+        allowResizeHandle = spec.allowResize;
+
+        header.setPadding(spec.headerPadStart, 0, spec.headerPadEnd,
+                spec.headerHeight < titleHeight ? 0 : dp(context, 2));
+        setFrameSize(header, MATCH, spec.headerHeight);
+        setLinearWidth(toolsButton, spec.headerHeight, 0f);
+        if (closeButton.getParent() == header) {
+            setLinearWidth(closeButton, spec.headerHeight, 0f);
+        }
+
+        FrameLayout.LayoutParams closeLp = (FrameLayout.LayoutParams) floatingClose.getLayoutParams();
+        int closeMargin = dp(context, spec.headerHeight < titleHeight ? 2 : 4);
+        if (closeLp.width != spec.headerHeight || closeLp.height != spec.headerHeight
+                || closeLp.topMargin != closeMargin || closeLp.getMarginEnd() != closeMargin) {
+            closeLp.width = spec.headerHeight;
+            closeLp.height = spec.headerHeight;
+            closeLp.topMargin = closeMargin;
+            closeLp.setMarginEnd(closeMargin);
+            floatingClose.setLayoutParams(closeLp);
+        }
+
+        if (spec.stackedSeek) {
+            if (progress.getParent() != seekRow) {
+                detach(progress);
+                seekRow.addView(progress, new LinearLayout.LayoutParams(MATCH, MATCH));
+            }
+            setLinearHeight(seekRow, spec.seekHeight);
+            seekRow.setVisibility(View.VISIBLE);
+        } else {
+            if (progress.getParent() != actionRow) {
+                detach(progress);
+                actionRow.addView(progress, 1, new LinearLayout.LayoutParams(0, MATCH, 1));
+            }
+            seekRow.setVisibility(View.GONE);
+        }
+
+        actionRow.setPadding(dp(context, 2), spec.stackedSeek ? 0 : dp(context, 2),
+                spec.allowResize ? spec.resizeSize : 0, 0);
+        setLinearHeight(actionRow, spec.rowHeight);
+
+        int btnW = spec.equalButtons ? 0 : spec.buttonWidth;
+        float btnWeight = spec.equalButtons ? 1f : 0f;
+        setLinearWidth(playButton, btnW, btnWeight);
+        setLinearWidth(swapButton, btnW, btnWeight);
+        setLinearWidth(audioButton, btnW, btnWeight);
+        swapButton.setVisibility(spec.showSwap ? View.VISIBLE : View.GONE);
+
+        setFrameSize(resizeHandle, spec.resizeSize, spec.resizeSize);
+        updateResizeHandleVisibility();
+    }
+
+    private ChromeSpec computeChromeSpec(int pixelW, int pixelH) {
+        if (pixelH < dp(context, 62)) {
+            int compactBtn = dp(context, 22);
+            return new ChromeSpec(
+                    false,
+                    compactBtn,
+                    dp(context, 4),
+                    0,
+                    0,
+                    dp(context, 24),
+                    compactBtn,
+                    false,
+                    pixelW >= dp(context, 115),
+                    pixelW >= dp(context, 160),
+                    compactBtn);
+        }
+        if (pixelW < dp(context, 160)) {
+            boolean tightH = pixelH < dp(context, 78);
+            int headerH = dp(context, tightH ? 22 : 26);
+            int seekH = dp(context, tightH ? 16 : 18);
+            int rowH = dp(context, tightH ? 22 : 26);
+            boolean fitResize = pixelW >= dp(context, 128);
+            int resizeSize = dp(context, tightH ? 22 : 24);
+            return new ChromeSpec(
+                    true,
+                    headerH,
+                    dp(context, 4),
+                    dp(context, 2),
+                    seekH,
+                    rowH,
+                    0,
+                    true,
+                    true,
+                    fitResize,
+                    resizeSize);
+        }
+        boolean shortH = pixelH < dp(context, 80);
+        int headerH = shortH ? dp(context, 26) : titleHeight;
+        int rowH = shortH ? dp(context, 28) : controlHeight;
+        int btnW = shortH ? dp(context, 28) : (pixelW < dp(context, 210) ? dp(context, 30) : controlHeight);
+        return new ChromeSpec(
+                false,
+                headerH,
+                dp(context, shortH ? 6 : 10),
+                dp(context, 2),
+                0,
+                rowH,
+                btnW,
+                false,
+                true,
+                true,
+                shortH ? dp(context, 26) : resizeHandleSize);
+    }
+
+    private static void setFrameSize(View view, int width, int height) {
+        if (view.getLayoutParams() instanceof FrameLayout.LayoutParams lp
+                && (lp.width != width || lp.height != height)) {
+            lp.width = width;
+            lp.height = height;
+            view.setLayoutParams(lp);
+        }
+    }
+
+    private static void setLinearWidth(View view, int width, float weight) {
+        if (view.getLayoutParams() instanceof LinearLayout.LayoutParams lp
+                && (lp.width != width || lp.weight != weight)) {
+            lp.width = width;
+            lp.weight = weight;
+            view.setLayoutParams(lp);
+        }
+    }
+
+    private static void setLinearHeight(View view, int height) {
+        if (view.getLayoutParams() instanceof LinearLayout.LayoutParams lp && lp.height != height) {
+            lp.height = height;
+            view.setLayoutParams(lp);
+        }
+    }
+
+    private boolean isControlsVisible() {
+        return (!thumbnailMode && showControls) || overlayVisible;
+    }
+
     private void updateResizeHandleVisibility() {
-        boolean visible = !thumbnailMode && (alwaysShowResize || showControls || overlayVisible || interacting);
+        boolean visible = allowResizeHandle && (thumbnailMode
+                ? (overlayVisible || interacting)
+                : (alwaysShowResize || showControls || overlayVisible || interacting));
         resizeHandle.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
@@ -821,12 +1025,12 @@ final class VideoPane {
 
     private void setOverlayVisible(boolean visible) {
         overlayVisible = visible;
-        controls.setVisibility(!thumbnailMode && (showControls || visible) ? View.VISIBLE : View.GONE);
-        floatingClose.setVisibility(!thumbnailMode && !showTitle && visible ? View.VISIBLE : View.GONE);
+        header.setVisibility(showTitle && (!thumbnailMode || visible) ? View.VISIBLE : View.GONE);
+        controls.setVisibility(isControlsVisible() ? View.VISIBLE : View.GONE);
+        floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
         updateResizeHandleVisibility();
         gestureLayer.setContentDescription(context.getString(
-                thumbnailMode ? R.string.expand_small_video :
-                        visible ? R.string.dismiss_controls : R.string.reveal_controls, source.title));
+                visible ? R.string.dismiss_controls : R.string.reveal_controls, source.title));
         updateProgress();
         scheduleOverlayHide();
     }
@@ -985,10 +1189,19 @@ final class VideoPane {
             }
 
             @Override
+            public void onRenderedFirstFrame() {
+                if (player == current) {
+                    capturePreviewFrame(false);
+                }
+            }
+
+            @Override
             public void onPlaybackStateChanged(int playbackState) {
                 if (player == current && playbackState == Player.STATE_READY) {
                     autoRefreshAttempted = false;
+                    refreshingDeep = false;
                     refreshFailed = false;
+                    failedStreamUrls.clear();
                 }
             }
 
@@ -1019,6 +1232,9 @@ final class VideoPane {
                     restartPlayerLocked();
                     return;
                 }
+                if (source != null && source.uri != null && source.isNetwork()) {
+                    failedStreamUrls.add(source.uri.toString());
+                }
                 if (!autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
                     autoRefreshAttempted = true;
                     beginSourceRefresh(false);
@@ -1030,6 +1246,33 @@ final class VideoPane {
         applyPlayRequest(playWhenStarted);
         player.prepare();
         updateControls();
+    }
+
+    private void capturePreviewFrame(boolean allowDark) {
+        if (thumbCaptured || player == null || source == null) {
+            return;
+        }
+        if (MediaPreview.hasFrame(source)) {
+            thumbCaptured = true;
+            return;
+        }
+        View videoView = surface.getVideoSurfaceView();
+        if (!(videoView instanceof TextureView tv) || !tv.isAvailable()) {
+            return;
+        }
+        Bitmap snapshot = tv.getBitmap(240, 150);
+        if (snapshot == null) {
+            return;
+        }
+        if (!allowDark && MediaPreview.isDarkFrame(snapshot)) {
+            snapshot.recycle();
+            view.removeCallbacks(retryThumbCapture);
+            view.postDelayed(retryThumbCapture, 1500);
+            return;
+        }
+        thumbCaptured = true;
+        VideoSize vs = player.getVideoSize();
+        MediaPreview.recordFrame(context, source, snapshot, durationMs(), vs.width, vs.height);
     }
 
     private void restartPlayerLocked() {
@@ -1068,12 +1311,14 @@ final class VideoPane {
     }
 
     void stop() {
+        view.removeCallbacks(retryThumbCapture);
         if (volumePopup != null) {
             volumePopup.dismiss();
         }
         setOverlayVisible(false);
         setInteracting(false);
         refreshingLink = false;
+        refreshingDeep = false;
         autoRefreshAttempted = false;
         if (player == null) {
             return;
@@ -1095,7 +1340,10 @@ final class VideoPane {
             return;
         }
         refreshingLink = false;
+        refreshingDeep = false;
         refreshFailed = false;
+        this.thumbCaptured = false;
+        view.removeCallbacks(retryThumbCapture);
         this.source = refreshed;
         this.playWhenStarted = resumeAfterRefresh;
         titleView.setText(refreshed.title);
@@ -1111,8 +1359,21 @@ final class VideoPane {
         playbackChanged.run();
     }
 
+    void onSourceRefreshStageChanged(boolean deepMode) {
+        if (!refreshingLink) {
+            return;
+        }
+        if (refreshingDeep != deepMode) {
+            refreshingDeep = deepMode;
+            if (!scrubbing) {
+                updateMessage();
+            }
+        }
+    }
+
     void onSourceRefreshFailed() {
         refreshingLink = false;
+        refreshingDeep = false;
         refreshFailed = true;
         updateControls();
         playbackChanged.run();
@@ -1120,6 +1381,7 @@ final class VideoPane {
 
     private void beginSourceRefresh(boolean manualRetry) {
         refreshingLink = true;
+        refreshingDeep = false;
         refreshFailed = false;
         if (player != null) {
             long currentPos = player.getCurrentPosition();
@@ -1131,7 +1393,10 @@ final class VideoPane {
             resumeAfterRefresh = manualRetry || playWhenStarted;
         }
         updateControls();
-        stageCallbacks.onRequestSourceRefresh(this, source, manualRetry);
+        Set<String> excluded = manualRetry
+                ? Collections.unmodifiableSet(new LinkedHashSet<>(failedStreamUrls))
+                : Collections.emptySet();
+        stageCallbacks.onRequestSourceRefresh(this, source, manualRetry, excluded);
     }
 
     private boolean isRefreshableError(PlaybackException error) {
@@ -1140,10 +1405,16 @@ final class VideoPane {
         }
         return switch (error.errorCode) {
             case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                 PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
                  PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
                  PlaybackException.ERROR_CODE_IO_NO_PERMISSION,
+                 PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
                  PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                 PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
                  PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
                  PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                  PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> true;
             default -> false;
@@ -1268,7 +1539,7 @@ final class VideoPane {
     }
 
     void updateProgress() {
-        if (thumbnailMode || (!showControls && !overlayVisible)) {
+        if (!isControlsVisible()) {
             return;
         }
         long duration = player == null ? 0 : player.getDuration();
@@ -1364,15 +1635,15 @@ final class VideoPane {
 
     private void updateMessage() {
         int label = 0;
-        boolean showOpenPage = false;
+        boolean showRecoveryActions = false;
         if (refreshingLink) {
-            label = R.string.refreshing_expired_link;
+            label = refreshingDeep ? R.string.refreshing_expired_link_deep : R.string.refreshing_expired_link;
         } else if (player != null) {
             PlaybackException error = player.getPlayerError();
             if (error != null) {
-                boolean canOpenPage = source != null && source.canRefreshFromPage() && isRefreshableError(error);
-                showOpenPage = canOpenPage;
-                if (refreshFailed && canOpenPage) {
+                boolean canRecover = source != null && source.canRefreshFromPage() && isRefreshableError(error);
+                showRecoveryActions = canRecover;
+                if (refreshFailed && canRecover) {
                     label = R.string.link_refresh_failed;
                 } else {
                     label = switch (error.errorCode) {
@@ -1382,6 +1653,7 @@ final class VideoPane {
                         case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                              PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> R.string.cannot_network;
                         case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                             PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
                              PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> R.string.cannot_http_denied;
                         case PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
                              PlaybackException.ERROR_CODE_DECODING_FAILED,
@@ -1394,16 +1666,16 @@ final class VideoPane {
                 label = R.string.buffering;
             }
         }
-        setMessage(label == 0 ? null : context.getString(label), showOpenPage);
+        setMessage(label == 0 ? null : context.getString(label), showRecoveryActions);
     }
 
     private void setMessage(String text) {
         setMessage(text, false);
     }
 
-    private void setMessage(String text, boolean showOpenPage) {
+    private void setMessage(String text, boolean showRecoveryActions) {
         message.setText(text);
-        openPageButton.setVisibility(text != null && showOpenPage ? View.VISIBLE : View.GONE);
+        messageActionsRow.setVisibility(text != null && showRecoveryActions ? View.VISIBLE : View.GONE);
         messageBox.setVisibility(text == null ? View.GONE : View.VISIBLE);
     }
 

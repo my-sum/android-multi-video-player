@@ -82,18 +82,16 @@ public final class DiscoveryTasks {
                 VideoSource original = VideoSource.fromJson(event.optJSONObject("source"));
                 if (original == null) return;
                 Context app = c.getApplicationContext();
-                VideoLinkRefresher refresher = new VideoLinkRefresher(app);
-                refresher.refresh(event, original, new VideoLinkRefresher.Callback() {
+                VideoLinkRefresher refresher = VideoLinkRefresher.getShared(app);
+                refresher.refresh(event, original, false, java.util.Collections.emptySet(), new VideoLinkRefresher.Callback() {
                     @Override public void onRefreshed(VideoSource updated) {
                         VideoLinkRefresher.persistRefresh(app, original, updated);
                         log(app,"刷新","已找到原片，请重新打开视频",page,null,null,false);
                         Toast.makeText(app, "已匹配原片，请重新打开视频", Toast.LENGTH_SHORT).show();
-                        refresher.destroy();
                     }
                     @Override public void onRefreshFailed() {
                         recordRefreshFailure(app,original);
                         Toast.makeText(app, R.string.link_refresh_failed,Toast.LENGTH_SHORT).show();
-                        refresher.destroy();
                     }
                 });
             }

@@ -172,11 +172,17 @@ public final class BackgroundSniffService extends Service {
                 }
                 if (!hits.isEmpty()) {
                     VideoSource best = hits.get(0);
-                    if (task.titleHint != null && !task.titleHint.isBlank()
+                    String keptTitle = (task.titleHint != null && !task.titleHint.isBlank()
                             && (best.title == null || best.title.equals("网页视频")
-                            || best.title.equals(best.hostSummary()))) {
-                        best = new VideoSource(best.id, best.sourceType, best.uri, task.titleHint,
-                                best.mimeType, best.headers, best.pageUrl, best.posterUrl, best.detectedAt);
+                            || best.title.equals(best.hostSummary())))
+                            ? task.titleHint : best.title;
+                    String keptPageUrl = (best.pageUrl != null && !best.pageUrl.isBlank()
+                            && !best.pageUrl.equalsIgnoreCase(best.uri.toString()))
+                            ? best.pageUrl : task.url;
+                    if (!keptTitle.equals(best.title)
+                            || (keptPageUrl != null && !keptPageUrl.equals(best.pageUrl))) {
+                        best = new VideoSource(best.id, best.sourceType, best.uri, keptTitle,
+                                best.mimeType, best.headers, keptPageUrl, best.posterUrl, best.detectedAt);
                     }
                     boolean added = playlistStore.add(best, true);
                     DiscoveryTasks.log(BackgroundSniffService.this,"分享",added ? "已加入待播" : "已在待播",

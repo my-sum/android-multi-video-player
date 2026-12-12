@@ -1107,6 +1107,20 @@ public final class BrowserWorkspaceView extends LinearLayout {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                super.doUpdateVisitedHistory(view, url, isReload);
+                if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
+                    boolean changed = !url.equals(tab.url);
+                    tab.url = url;
+                    tab.showingHome = false;
+                    tab.hasLoadedPage = true;
+                    if (changed && tab == activeTab()) {
+                        syncActiveTabUi();
+                    }
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
                     tab.url = url;
@@ -1263,10 +1277,44 @@ public final class BrowserWorkspaceView extends LinearLayout {
         }
     }
 
+    private VideoSource ensureMainPageUrl(VideoSource candidate, BrowserTab tab) {
+        if (candidate == null || tab == null) {
+            return candidate;
+        }
+        String liveUrl = null;
+        try {
+            liveUrl = tab.webView.getUrl();
+        } catch (Exception ignored) {
+        }
+        String mainPage = (liveUrl != null && !liveUrl.isBlank() && !"about:blank".equalsIgnoreCase(liveUrl))
+                ? liveUrl.trim()
+                : (tab.url != null && !tab.url.isBlank() && !"about:blank".equalsIgnoreCase(tab.url)
+                ? tab.url.trim() : null);
+        if (mainPage == null || (candidate.uri != null && mainPage.equalsIgnoreCase(candidate.uri.toString()))) {
+            return candidate;
+        }
+        if (candidate.pageUrl != null && !candidate.pageUrl.isBlank()
+                && !"about:blank".equalsIgnoreCase(candidate.pageUrl)
+                && (candidate.uri == null || !candidate.pageUrl.equalsIgnoreCase(candidate.uri.toString()))) {
+            return candidate;
+        }
+        return new VideoSource(
+                candidate.id,
+                candidate.sourceType,
+                candidate.uri,
+                candidate.title,
+                candidate.mimeType,
+                candidate.headers,
+                mainPage,
+                candidate.posterUrl,
+                candidate.detectedAt);
+    }
+
     private void recordTabVideo(BrowserTab tab, VideoSource candidate) {
         if (candidate == null || !tabs.contains(tab) || tab.showingHome) {
             return;
         }
+        candidate = ensureMainPageUrl(candidate, tab);
         for (VideoSource existing : tab.detectedVideos) {
             if (existing.uri.equals(candidate.uri)) {
                 return;
@@ -1672,7 +1720,8 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
     private void commitSelectedVideos(BrowserTab tab, boolean openPlayerNow) {
         int newlyAdded = 0;
-        for (VideoSource src : tab.detectedVideos) {
+        for (VideoSource rawSrc : tab.detectedVideos) {
+            VideoSource src = ensureMainPageUrl(rawSrc, tab);
             if (cardSelectedIds.contains(src.id)
                     && (openPlayerNow ? playlistStore.addOrStage(src) : playlistStore.add(src, false))) {
                 newlyAdded++;

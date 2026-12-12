@@ -2,6 +2,7 @@ package com.local.multivideo.sniffer;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,27 +18,26 @@ import android.webkit.WebViewClient;
 import com.local.multivideo.core.VideoSource;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * High-speed, video-only sniffer:
- * - Pre-warmable offscreen WebView (eliminates cold-start delay on first tap)
- * - Runs Fast HTTP Probe AND offscreen WebView in parallel (race mode)
- * - Aggressively blocks CSS, fonts, images, audio, ads/trackers, media segments, and large video payloads
- *   inside shouldInterceptRequest so only HTML/JS/API/video-manifest requests use bandwidth
- * - Fast non-resetting settle after first video hit + early stop after page load
+ * Lightweight, non-blocking background video sniffer:
+ * <ul>
+ *   <li>Runs pure background-thread HTTP extraction ({@link HttpPageVideoExtractor}) first or in
+ *       parallel without touching the UI thread.</li>
+ *   <li>When JS execution is needed, uses a tiny (360×640), resource-blocked offscreen WebView
+ *       (no images, no CSS, no fonts, no media segments, no ads, no layout reflows, no
+ *       MutationObserver storms) and immediately pauses Chromium when idle.</li>
+ * </ul>
  */
 public final class PageVideoSniffer {
     public interface Listener {
@@ -45,11 +45,9 @@ public final class PageVideoSniffer {
         void onCompleted(List<VideoSource> hits, boolean timedOut);
     }
 
-    private static final long PAGE_TIMEOUT_MS = 9_000L;
-    private static final long SETTLE_AFTER_HIT_MS = 1_100L;
-    private static final long EARLY_STOP_AFTER_LOAD_MS = 3_500L;
-    private static final int HTTP_PROBE_TIMEOUT_MS = 2_500;
-    private static final int MAX_HTML_PROBE_BYTES = 64 * 1024;
+    private static final long PAGE_TIMEOUT_MS = 7_500L;
+    private static final long SETTLE_AFTER_HIT_MS = 1_000L;
+    private static final long EARLY_STOP_AFTER_LOAD_MS = 2_800L;
     private static final int MAX_HITS = 10;
 
     private static final String[] BLOCKED_EXTENSIONS = {
@@ -68,19 +66,99 @@ public final class PageVideoSniffer {
             "analytics.", "telemetry.", "tracker."
     };
 
-    private static final String AUTO_PROBE_JS = VideoSniffer.DOM_SCAN_JS + """
+    // Lightweight JS hook: captures fetch/XHR media URLs and inspects <video>/<source>
+    // WITHOUT MutationObserver storms or getBoundingClientRect() layout reflows.
+    private static final String LIGHT_HOOK_JS = """
             (function() {
-              try {
-                var videos = document.querySelectorAll('video');
-                for (var i = 0; i < videos.length; i++) {
-                  var v = videos[i];
-                  v.muted = true;
-                  if (v.paused && typeof v.play === 'function') {
-                    var p = v.play();
-                    if (p && typeof p.catch === 'function') p.catch(function(){});
+              if (!window.MultiVideoSniffer || window.__mvLightHooked) return;
+              window.__mvLightHooked = true;
+              function looksLikeMedia(u) {
+                if (!u || typeof u !== 'string') return false;
+                var l = u.toLowerCase();
+                return l.indexOf('.m3u8') >= 0 || l.indexOf('.mpd') >= 0
+                  || l.indexOf('.mp4') >= 0 || l.indexOf('.webm') >= 0
+                  || l.indexOf('.m4v') >= 0 || l.indexOf('format=m3u8') >= 0
+                  || l.indexOf('mime=video') >= 0;
+              }
+              function report(u) {
+                if (!u || typeof u !== 'string') return;
+                var t = u.trim();
+                if (!t || t.startsWith('blob:') || t.startsWith('data:')) return;
+                try {
+                  var full = new URL(t, window.location.href).href;
+                  if (looksLikeMedia(full)) {
+                    window.MultiVideoSniffer.onVideoFound(full, document.title || '', '', '');
                   }
+                } catch (e) {}
+              }
+              try {
+                var origFetch = window.fetch;
+                if (typeof origFetch === 'function') {
+                  window.fetch = function(input) {
+                    try { report(typeof input === 'string' ? input : (input && input.url)); } catch (e) {}
+                    return origFetch.apply(this, arguments);
+                  };
                 }
               } catch (e) {}
+              try {
+                var origOpen = XMLHttpRequest.prototype.open;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                  try { report(String(url)); } catch (e) {}
+                  return origOpen.apply(this, arguments);
+                };
+              } catch (e) {}
+            })();
+            """;
+
+    private static final String LIGHT_PROBE_JS = LIGHT_HOOK_JS + """
+            (function() {
+              if (!window.MultiVideoSniffer) return;
+              function resolveUrl(raw, base) {
+                if (!raw || typeof raw !== 'string') return '';
+                var t = raw.trim();
+                if (!t || t.startsWith('blob:') || t.startsWith('data:') || t.startsWith('javascript:')) return '';
+                try { return new URL(t, base || window.location.href).href; } catch (e) { return ''; }
+              }
+              function scanDoc(doc, base) {
+                if (!doc) return;
+                var docTitle = doc.title || document.title || '';
+                var videos = doc.querySelectorAll('video');
+                for (var i = 0; i < videos.length; i++) {
+                  var v = videos[i];
+                  var title = v.getAttribute('title') || v.getAttribute('aria-label') || docTitle;
+                  var poster = v.poster || '';
+                  if (v.currentSrc) {
+                    var u1 = resolveUrl(v.currentSrc, base);
+                    if (u1) window.MultiVideoSniffer.onVideoFound(u1, title, resolveUrl(poster, base), '');
+                  }
+                  if (v.src) {
+                    var u2 = resolveUrl(v.src, base);
+                    if (u2) window.MultiVideoSniffer.onVideoFound(u2, title, resolveUrl(poster, base), '');
+                  }
+                  var sources = v.querySelectorAll('source');
+                  for (var j = 0; j < sources.length; j++) {
+                    var s = sources[j];
+                    if (s.src) {
+                      var u3 = resolveUrl(s.src, base);
+                      if (u3) window.MultiVideoSniffer.onVideoFound(u3, title, resolveUrl(poster, base), s.type || '');
+                    }
+                  }
+                  try {
+                    v.muted = true;
+                    if (v.paused && typeof v.play === 'function') {
+                      var p = v.play();
+                      if (p && typeof p.catch === 'function') p.catch(function(){});
+                    }
+                  } catch (e) {}
+                }
+                var iframes = doc.querySelectorAll('iframe');
+                for (var f = 0; f < iframes.length; f++) {
+                  try {
+                    if (iframes[f].contentDocument) scanDoc(iframes[f].contentDocument, iframes[f].src || base);
+                  } catch (e) {}
+                }
+              }
+              try { scanDoc(document, window.location.href); } catch (e) {}
             })();
             """;
 
@@ -88,14 +166,16 @@ public final class PageVideoSniffer {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
     private final List<VideoSource> activeHits = new ArrayList<>();
+    private final Set<String> webViewHitUrls = new LinkedHashSet<>();
 
     private WebView hiddenWebView;
+    private String defaultMobileUa;
     private volatile String webUserAgent = VideoSniffer.cleanMobileUserAgent(null);
     private volatile String activePageUrl = "";
     private volatile String activePageTitle = "";
 
     private volatile long activeSessionId;
-    private boolean running;
+    private volatile boolean running;
     private boolean settleScheduled;
     private Listener activeListener;
 
@@ -104,7 +184,6 @@ public final class PageVideoSniffer {
     private final Runnable earlyStopRunnable = () -> completeActiveSession(false);
     private final Runnable delayedProbe1 = this::triggerDomProbe;
     private final Runnable delayedProbe2 = this::triggerDomProbe;
-    private final Runnable delayedProbe3 = this::triggerDomProbe;
 
     public PageVideoSniffer(Context context) {
         this.appContext = context.getApplicationContext();
@@ -118,13 +197,39 @@ public final class PageVideoSniffer {
             if (hiddenWebView == null) {
                 try {
                     ensureHiddenWebView();
+                    hiddenWebView.onPause();
                 } catch (Exception ignored) {
                 }
             }
         });
     }
 
+    public boolean isLiveWebViewHit(VideoSource source) {
+        return source != null && source.uri != null && webViewHitUrls.contains(source.uri.toString());
+    }
+
+    /**
+     * Standard sniff: tries pure-background HTTP extraction first, and only falls back to
+     * the lightweight offscreen WebView when pure HTTP yields no video streams.
+     */
     public void sniff(String url, String titleHint, Map<String, String> headers, Listener listener) {
+        sniffInternal(url, titleHint, headers, true, listener);
+    }
+
+    /**
+     * Lightweight offscreen WebView pass without re-running HTTP extraction
+     * (used by {@link VideoLinkRefresher} after Stage 1 pure-HTTP already ran).
+     */
+    void sniffWebViewOnly(String url, String titleHint, Map<String, String> headers, Listener listener) {
+        sniffInternal(url, titleHint, headers, false, listener);
+    }
+
+    private void sniffInternal(
+            String url,
+            String titleHint,
+            Map<String, String> headers,
+            boolean tryHttpFirst,
+            Listener listener) {
         cancel();
         if (url == null || url.isBlank()) {
             if (listener != null) {
@@ -137,49 +242,48 @@ public final class PageVideoSniffer {
         settleScheduled = false;
         activeListener = listener;
         activeHits.clear();
+        webViewHitUrls.clear();
         activePageUrl = url;
         activePageTitle = titleHint == null ? "" : titleHint.trim();
 
         Map<String, String> safeHeaders = headers == null ? Collections.emptyMap() : new LinkedHashMap<>(headers);
 
-        // Stage 0: Instant direct media URL check (0ms)
+        // Stage 0: Instant direct media URL check (0ms, no network)
         Uri uri = Uri.parse(url);
         String directMime = VideoSniffer.detectMimeFromUrl(uri);
         if (directMime != null) {
             String title = VideoSniffer.resolveTitle(activePageTitle, uri);
             Map<String, String> merged = VideoSniffer.collectHeaders(url, safeHeaders, url, webUserAgent);
             VideoSource source = VideoSource.web(url, title, directMime, merged, url, null);
-            recordHit(sessionId, source, false);
+            recordHit(sessionId, source, false, false);
             completeActiveSession(false);
             return;
         }
 
-        // Launch Stage 1 (Fast HTTP probe) AND Stage 2 (Resource-blocked WebView) IN PARALLEL!
-        // Whichever detects video(s) first immediately updates the UI.
-        startHeadlessWebView(sessionId, url, safeHeaders);
-
-        probeExecutor.execute(() -> {
-            ProbeOutcome outcome = fastHttpProbe(sessionId, url, activePageTitle, safeHeaders);
-            if (sessionId != activeSessionId) {
-                return;
-            }
-            if (outcome.directHit == null && outcome.htmlHits.isEmpty()) {
-                return;
-            }
-            mainHandler.post(() -> {
-                if (sessionId != activeSessionId || !running) {
+        if (tryHttpFirst) {
+            probeExecutor.execute(() -> {
+                List<VideoSource> httpHits = HttpPageVideoExtractor.extractFromPageUrl(
+                        url, activePageTitle, safeHeaders, webUserAgent);
+                if (sessionId != activeSessionId) {
                     return;
                 }
-                if (outcome.directHit != null) {
-                    recordHit(sessionId, outcome.directHit, false);
-                    completeActiveSession(false);
-                    return;
-                }
-                for (VideoSource hit : outcome.htmlHits) {
-                    recordHit(sessionId, hit, true);
-                }
+                mainHandler.post(() -> {
+                    if (sessionId != activeSessionId || !running) {
+                        return;
+                    }
+                    if (!httpHits.isEmpty()) {
+                        for (VideoSource hit : httpHits) {
+                            recordHit(sessionId, hit, false, false);
+                        }
+                        completeActiveSession(false);
+                        return;
+                    }
+                    startHeadlessWebView(sessionId, url, safeHeaders);
+                });
             });
-        });
+        } else {
+            startHeadlessWebView(sessionId, url, safeHeaders);
+        }
     }
 
     public void cancel() {
@@ -192,6 +296,7 @@ public final class PageVideoSniffer {
             try {
                 hiddenWebView.stopLoading();
                 hiddenWebView.loadUrl("about:blank");
+                hiddenWebView.onPause();
             } catch (Exception ignored) {
             }
         }
@@ -211,97 +316,14 @@ public final class PageVideoSniffer {
         probeExecutor.shutdownNow();
     }
 
-    private static final class ProbeOutcome {
-        final VideoSource directHit;
-        final List<VideoSource> htmlHits;
-
-        ProbeOutcome(VideoSource directHit, List<VideoSource> htmlHits) {
-            this.directHit = directHit;
-            this.htmlHits = htmlHits;
-        }
-    }
-
-    private ProbeOutcome fastHttpProbe(long sessionId, String targetUrl, String titleHint, Map<String, String> headers) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(targetUrl);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(true);
-            conn.setConnectTimeout(HTTP_PROBE_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_PROBE_TIMEOUT_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", webUserAgent);
-            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.9");
-            for (Map.Entry<String, String> entry : headers.entrySet()) {
-                conn.setRequestProperty(entry.getKey(), entry.getValue());
-            }
-            int code = conn.getResponseCode();
-            if (sessionId != activeSessionId) {
-                return new ProbeOutcome(null, Collections.emptyList());
-            }
-            if (code >= 200 && code < 400) {
-                String finalUrl = conn.getURL().toString();
-                String contentType = conn.getContentType();
-                String directMime = VideoSniffer.detectMimeFromUrl(Uri.parse(finalUrl));
-                if (directMime == null) {
-                    directMime = VideoSniffer.normalizeMime(contentType);
-                }
-                if (directMime != null) {
-                    Map<String, String> merged = VideoSniffer.collectHeaders(finalUrl, headers, targetUrl, webUserAgent);
-                    String title = VideoSniffer.resolveTitle(titleHint, Uri.parse(finalUrl));
-                    return new ProbeOutcome(
-                            VideoSource.web(finalUrl, title, directMime, merged, targetUrl, null),
-                            Collections.emptyList());
-                }
-                if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("html")) {
-                    String snippet = readBoundedUtf8(conn.getInputStream(), MAX_HTML_PROBE_BYTES, sessionId);
-                    if (sessionId != activeSessionId) {
-                        return new ProbeOutcome(null, Collections.emptyList());
-                    }
-                    List<VideoSource> htmlHits = VideoSniffer.extractFromHtmlSnippet(
-                            snippet, finalUrl, titleHint, webUserAgent);
-                    if (!htmlHits.isEmpty()) {
-                        return new ProbeOutcome(null, htmlHits);
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
-        }
-        return new ProbeOutcome(null, Collections.emptyList());
-    }
-
-    private String readBoundedUtf8(InputStream in, int maxBytes, long sessionId) {
-        if (in == null) {
-            return "";
-        }
-        try (InputStream stream = in) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(16384, maxBytes));
-            byte[] buf = new byte[4096];
-            int total = 0;
-            int read;
-            while (total < maxBytes && sessionId == activeSessionId
-                    && (read = stream.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
-                out.write(buf, 0, read);
-                total += read;
-            }
-            return out.toString(StandardCharsets.UTF_8.name());
-        } catch (Exception ignored) {
-            return "";
-        }
-    }
-
     @SuppressLint("SetJavaScriptEnabled")
     private void startHeadlessWebView(long sessionId, String url, Map<String, String> headers) {
         ensureHiddenWebView();
+        applyRequestUserAgent(headers);
         clearTimers();
         mainHandler.postDelayed(timeoutRunnable, PAGE_TIMEOUT_MS);
-        mainHandler.postDelayed(delayedProbe1, 700L);
-        mainHandler.postDelayed(delayedProbe2, 1_700L);
-        mainHandler.postDelayed(delayedProbe3, 3_000L);
+        mainHandler.postDelayed(delayedProbe1, 1_100L);
+        mainHandler.postDelayed(delayedProbe2, 2_400L);
 
         if (sessionId != activeSessionId || !running) {
             return;
@@ -318,6 +340,29 @@ public final class PageVideoSniffer {
         }
     }
 
+    private void applyRequestUserAgent(Map<String, String> headers) {
+        if (hiddenWebView == null) {
+            return;
+        }
+        String requestedUa = null;
+        if (headers != null) {
+            for (Map.Entry<String, String> entry : headers.entrySet()) {
+                if ("User-Agent".equalsIgnoreCase(entry.getKey())
+                        && entry.getValue() != null && !entry.getValue().isBlank()) {
+                    requestedUa = entry.getValue().trim();
+                    break;
+                }
+            }
+        }
+        String effectiveUa = requestedUa != null
+                ? requestedUa
+                : (defaultMobileUa != null ? defaultMobileUa : VideoSniffer.cleanMobileUserAgent(null));
+        if (!effectiveUa.equals(webUserAgent)) {
+            webUserAgent = effectiveUa;
+            hiddenWebView.getSettings().setUserAgentString(effectiveUa);
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private void ensureHiddenWebView() {
         if (hiddenWebView != null) {
@@ -325,10 +370,11 @@ public final class PageVideoSniffer {
             return;
         }
         hiddenWebView = new WebView(appContext);
-        int wSpec = View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY);
-        int hSpec = View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY);
+        // Compact offscreen viewport minimizes Chromium layout/raster overhead on the main thread.
+        int wSpec = View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY);
+        int hSpec = View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY);
         hiddenWebView.measure(wSpec, hSpec);
-        hiddenWebView.layout(0, 0, 1080, 1920);
+        hiddenWebView.layout(0, 0, 360, 640);
 
         WebSettings settings = hiddenWebView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -338,7 +384,8 @@ public final class PageVideoSniffer {
         settings.setLoadsImagesAutomatically(false);
         settings.setBlockNetworkImage(true);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
-        webUserAgent = VideoSniffer.cleanMobileUserAgent(settings.getUserAgentString());
+        defaultMobileUa = VideoSniffer.cleanMobileUserAgent(settings.getUserAgentString());
+        webUserAgent = defaultMobileUa;
         settings.setUserAgentString(webUserAgent);
 
         CookieManager cookies = CookieManager.getInstance();
@@ -347,6 +394,20 @@ public final class PageVideoSniffer {
 
         hiddenWebView.addJavascriptInterface(new HiddenSnifferBridge(), VideoSniffer.JS_BRIDGE_NAME);
         hiddenWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (!running) {
+                    return;
+                }
+                if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
+                    activePageUrl = url;
+                }
+                try {
+                    view.evaluateJavascript(LIGHT_HOOK_JS, null);
+                } catch (Exception ignored) {
+                }
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (!running) {
@@ -360,7 +421,6 @@ public final class PageVideoSniffer {
                     activePageTitle = title;
                 }
                 triggerDomProbe();
-                // If page finished loading and still no hits after 3.5s, stop early instead of waiting full timeout.
                 mainHandler.removeCallbacks(earlyStopRunnable);
                 if (activeHits.isEmpty()) {
                     mainHandler.postDelayed(earlyStopRunnable, EARLY_STOP_AFTER_LOAD_MS);
@@ -379,16 +439,14 @@ public final class PageVideoSniffer {
                     VideoSource candidate = VideoSniffer.inspectRequest(
                             request, activePageUrl, activePageTitle, webUserAgent);
                     if (candidate != null) {
-                        mainHandler.post(() -> recordHit(sid, candidate, true));
-                        // Once a direct progressive video file (.mp4/.webm/etc.) is captured, block the hidden
-                        // WebView from downloading megabytes of video bytes!
+                        mainHandler.post(() -> recordHit(sid, candidate, true, true));
                         String badge = candidate.formatBadge();
                         if (!"HLS".equals(badge) && !"DASH".equals(badge)) {
                             return emptyResponse();
                         }
                         return super.shouldInterceptRequest(view, request);
                     }
-                    // 2. Aggressively block CSS, fonts, images, ads, trackers, and media segments
+                    // 2. Always block CSS, fonts, images, ads, trackers, and media segments
                     if (shouldBlockNonVideoResource(reqUri)) {
                         return emptyResponse();
                     }
@@ -427,18 +485,25 @@ public final class PageVideoSniffer {
     private void triggerDomProbe() {
         if (hiddenWebView != null && running) {
             try {
-                hiddenWebView.evaluateJavascript(AUTO_PROBE_JS, null);
+                hiddenWebView.evaluateJavascript(LIGHT_PROBE_JS, null);
             } catch (Exception ignored) {
             }
         }
     }
 
-    private void recordHit(long sessionId, VideoSource candidate, boolean scheduleSettleTimer) {
+    private void recordHit(long sessionId, VideoSource candidate, boolean scheduleSettleTimer, boolean fromWebView) {
         if (sessionId != activeSessionId || !running || candidate == null) {
             return;
         }
-        for (VideoSource existing : activeHits) {
+        if (fromWebView) {
+            webViewHitUrls.add(candidate.uri.toString());
+        }
+        for (int i = 0; i < activeHits.size(); i++) {
+            VideoSource existing = activeHits.get(i);
             if (existing.uri.equals(candidate.uri)) {
+                if (fromWebView && candidate.headers.size() > existing.headers.size()) {
+                    activeHits.set(i, candidate);
+                }
                 return;
             }
         }
@@ -455,7 +520,6 @@ public final class PageVideoSniffer {
         if (activeListener != null) {
             activeListener.onHitsUpdated(Collections.unmodifiableList(new ArrayList<>(activeHits)));
         }
-        // Schedule settle ONCE after first hit so sniffing closes briskly instead of resetting endlessly.
         if (scheduleSettleTimer && !settleScheduled) {
             settleScheduled = true;
             mainHandler.postDelayed(settleRunnable, SETTLE_AFTER_HIT_MS);
@@ -473,6 +537,7 @@ public final class PageVideoSniffer {
             try {
                 hiddenWebView.stopLoading();
                 hiddenWebView.loadUrl("about:blank");
+                hiddenWebView.onPause();
             } catch (Exception ignored) {
             }
         }
@@ -492,7 +557,6 @@ public final class PageVideoSniffer {
         mainHandler.removeCallbacks(earlyStopRunnable);
         mainHandler.removeCallbacks(delayedProbe1);
         mainHandler.removeCallbacks(delayedProbe2);
-        mainHandler.removeCallbacks(delayedProbe3);
     }
 
     private final class HiddenSnifferBridge {
@@ -506,7 +570,7 @@ public final class PageVideoSniffer {
             VideoSource candidate = VideoSniffer.inspectDomVideo(
                     mediaUrl, effectiveTitle, posterUrl, mimeType, activePageUrl, webUserAgent);
             if (candidate != null) {
-                mainHandler.post(() -> recordHit(sid, candidate, true));
+                mainHandler.post(() -> recordHit(sid, candidate, true, true));
             }
         }
     }
