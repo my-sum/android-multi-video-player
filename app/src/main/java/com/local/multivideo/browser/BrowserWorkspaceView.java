@@ -55,6 +55,7 @@ import android.widget.Toast;
 
 import com.local.multivideo.R;
 import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.discovery.BackgroundDiscoveryService;
 import com.local.multivideo.discovery.DiscoveryConfigStore;
 import com.local.multivideo.discovery.DiscoveryEngine;
@@ -1617,6 +1618,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setText(src.title);
         info.addView(title, new LinearLayout.LayoutParams(MATCH, WRAP));
+        info.addView(MediaPreview.strip(context, src));
 
         LinearLayout meta = row(context);
         TextView badge = text(context, 10, ACCENT);

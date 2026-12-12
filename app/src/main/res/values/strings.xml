@@ -315,4 +315,5 @@
     <string name="canvas_delete">确定删除这个画布？</string>
     <string name="canvas_hint">离开播放页时自动记录上次画布。也可以将常用组合单独命名保存。</string>
     <string name="layout_title">画布布局 · 横竖屏独立记忆</string>
+    <string name="preview_video">静音预览 %1$s</string>
 </resources>

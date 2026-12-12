@@ -28,6 +28,7 @@ import android.widget.Toast;
 
 import com.local.multivideo.R;
 import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.discovery.DiscoveredVideo;
 import com.local.multivideo.discovery.DiscoveryStore;
 import com.local.multivideo.player.PlaylistStore;
@@ -551,6 +552,8 @@ public final class CategoryArchiveView extends FrameLayout {
                     titleView.setEllipsize(TextUtils.TruncateAt.END);
                     card.addView(titleView, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+                    LinearLayout preview = row(context);
+                    card.addView(preview);
                     LinearLayout metaRow = row(context);
                     metaRow.setGravity(Gravity.CENTER_VERTICAL);
                     LinearLayout.LayoutParams metaRowLp = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -615,6 +618,7 @@ public final class CategoryArchiveView extends FrameLayout {
                     wrapper.addView(card, new FrameLayout.LayoutParams(MATCH, WRAP));
                     holder = new VideoHolder(titleView, formatPill, matchPill, metaText,
                             addPlaylistBtn, playNowBtn, deleteBtn);
+                    holder.preview = preview;
                     wrapper.setTag(holder);
                     convertView = wrapper;
                 } else {
@@ -623,6 +627,8 @@ public final class CategoryArchiveView extends FrameLayout {
 
                 ArchivedVideo item = getItem(position);
                 VideoSource source = item.source;
+                holder.preview.removeAllViews();
+                holder.preview.addView(MediaPreview.strip(context, source), new LinearLayout.LayoutParams(MATCH, WRAP));
                 holder.title.setText(ALL_CATEGORIES.equals(openCategoryId)
                         ? context.getString(R.string.archive_category_and_title,
                                 categoryNames.getOrDefault(item.categoryId, ""), source.title)
@@ -901,6 +907,7 @@ public final class CategoryArchiveView extends FrameLayout {
     }
 
     private static final class VideoHolder {
+        LinearLayout preview;
         final TextView title;
         final TextView formatPill;
         final TextView matchPill;

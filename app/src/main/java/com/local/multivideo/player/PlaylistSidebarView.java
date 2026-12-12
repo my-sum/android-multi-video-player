@@ -22,6 +22,7 @@ import android.widget.TextView;
 
 import com.local.multivideo.R;
 import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.discovery.DiscoveredVideo;
 import com.local.multivideo.discovery.DiscoveryEngine;
 
@@ -292,6 +293,7 @@ final class PlaylistSidebarView extends LinearLayout {
             return;
         }
         this.open = open;
+        if (open) renderCurrentState();
         setVisibility(open ? VISIBLE : GONE);
     }
 
@@ -308,7 +310,7 @@ final class PlaylistSidebarView extends LinearLayout {
         this.latestTargetPaneTitle = targetPaneTitle;
         this.latestActivePaneMap = activePaneMap == null ? Collections.emptyMap() : activePaneMap;
         this.latestCanAddNewPane = canAddNewPane;
-        renderCurrentState();
+        if (open) renderCurrentState();
     }
 
     private void renderCurrentState() {
@@ -441,6 +443,7 @@ final class PlaylistSidebarView extends LinearLayout {
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         body.addView(titleView, new LayoutParams(MATCH, WRAP));
 
+        body.addView(MediaPreview.strip(ctx, source));
         body.addView(buildMetaRow(ctx, source, paneNumbers, null, false), metaRowLp(ctx));
         rowView.addView(body, new LayoutParams(0, WRAP, 1f));
 
@@ -501,6 +504,7 @@ final class PlaylistSidebarView extends LinearLayout {
         titleRow.addView(titleView, new LayoutParams(0, WRAP, 1f));
         clickArea.addView(titleRow, new LayoutParams(MATCH, WRAP));
 
+        clickArea.addView(MediaPreview.strip(ctx, source));
         clickArea.addView(buildMetaRow(ctx, source, paneNumbers, item.matchReason, played), metaRowLp(ctx));
         card.addView(clickArea, new LayoutParams(MATCH, WRAP));
 
