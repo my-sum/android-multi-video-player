@@ -85,8 +85,12 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         return instance;
     }
 
+    private final Context appContext;
+    void filtersChanged() { notifyListeners(); }
+
     private DiscoveryStore(Context context) {
         super(context, DB_NAME, null, DB_VERSION);
+        appContext = context;
     }
 
     public void addListener(Listener listener) {
@@ -174,10 +178,13 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                 }
             }
         }
+        if (DiscoveryFilters.enabled(appContext)) list.removeIf(new DiscoveryFilters(appContext)::blocks);
         return list;
     }
 
     public synchronized int getUnwatchedCount() {
+        if (DiscoveryFilters.enabled(appContext)) return (int) getActiveItems().stream()
+                .filter(item -> item.status == DiscoveredVideo.Status.UNWATCHED).count();
         return (int) DatabaseUtils.queryNumEntries(
                 getReadableDatabase(),
                 TABLE_ITEMS,
@@ -186,6 +193,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
     }
 
     public synchronized int getActiveCount() {
+        if (DiscoveryFilters.enabled(appContext)) return getActiveItems().size();
         return (int) DatabaseUtils.queryNumEntries(
                 getReadableDatabase(),
                 TABLE_ITEMS,

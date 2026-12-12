@@ -548,7 +548,7 @@ final class PlaylistSidebarView extends LinearLayout {
         prLp.setMarginEnd(dp(ctx, 6));
         actions.addView(promoteBtn, prLp);
 
-        Button dismissBtn = button(ctx, R.string.discovery_dismiss, false);
+        Button dismissBtn = button(ctx, R.string.not_interested, false);
         dismissBtn.setTextSize(11);
         dismissBtn.setTextColor(DISMISS_TEXT);
         dismissBtn.setBackground(shape(ctx, DISMISS_BG, 14, 0));

@@ -95,6 +95,9 @@ public final class DiscoverySettingsView extends LinearLayout {
         content.addView(buildStrategyCard(), new LayoutParams(MATCH, WRAP));
         Button limits = button(context, R.string.limit_settings, false);
         limits.setOnClickListener(v -> DiscoveryLimits.show(context));
+        Button filters = button(context, R.string.discovery_filters, false);
+        filters.setOnClickListener(v -> DiscoveryFilters.show(context,null));
+        content.addView(filters, new LayoutParams(MATCH, dp(context, 42)));
         content.addView(limits, new LayoutParams(MATCH, dp(context, 42)));
 
         content.addView(buildSectionLabel("初始母网页（按站点配置偏好）"), sectionLabelLp(true));

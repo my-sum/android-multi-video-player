@@ -332,4 +332,9 @@
     <string name="retry_task">重试</string>
     <string name="task_history">后台任务与失败记录</string>
     <string name="clear_task_log">清空任务记录？不会取消正在进行的任务。</string>
+    <string name="not_interested">不感兴趣</string>
+    <string name="discovery_filters">屏蔽来源、关键词与分类</string>
+    <string name="filter_terms">标题关键词</string>
+    <string name="filter_hosts">域名，如 example.com</string>
+    <string name="filter_hint">每项用逗号或空格分隔。勾选分类会按其匹配词屏蔽。不影响待播和已存档视频，清空规则可恢复显示。</string>
 </resources>

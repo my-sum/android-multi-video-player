@@ -1313,9 +1313,9 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
             @Override
             public void onDismissDiscoveredItem(DiscoveredVideo item) {
-                if (item != null && discoveryStore.dismissItem(item.id, interestProfileStore)) {
-                    toast(R.string.discovery_dismissed_toast);
-                }
+                if (item != null) com.local.multivideo.discovery.DiscoveryFilters.options(context, item, () -> {
+                    if (discoveryStore.dismissItem(item.id, interestProfileStore)) toast(R.string.discovery_dismissed_toast);
+                });
             }
 
             @Override

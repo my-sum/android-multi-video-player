@@ -133,11 +133,14 @@ public final class DiscoveryEngine {
      */
     public RunOutcome runRound(String onlySeedId, boolean autoRefillMode, ProgressListener listener) {
         DiscoveryConfigStore.DiscoverySettings settings = configStore.getSettings();
-        List<DiscoverySeed> seeds = resolveTargetSeeds(onlySeedId);
+        List<DiscoverySeed> seeds = new ArrayList<>(resolveTargetSeeds(onlySeedId));
         if (seeds.isEmpty()) {
             return new RunOutcome(0, 0, 0, false, null);
         }
 
+        DiscoveryFilters filters = new DiscoveryFilters(appContext);
+        seeds.removeIf(s -> filters.blocks(s.startUrl, ""));
+        if (seeds.isEmpty()) return new RunOutcome(0, 0, 0, false, null);
         int currentUnwatched = discoveryStore.getUnwatchedCount();
         int targetVideos = computeTargetVideos(settings, currentUnwatched, autoRefillMode);
         if (targetVideos <= 0) {
@@ -191,6 +194,10 @@ public final class DiscoveryEngine {
                 continue;
             }
             consecutiveEmptyPolls = 0;
+            if (filters.blocks(entry.url,entry.anchorText)) {
+                discoveryStore.finishFrontier(entry.urlKey,false);
+                continue;
+            }
 
             Map<String, Double> learnedWeights = weightsBySeed.getOrDefault(seed.id, Collections.emptyMap());
 
@@ -234,6 +241,10 @@ public final class DiscoveryEngine {
                 }
                 if (best != null) {
                     VideoSource normalized = applyTitleFallback(best, entry.anchorText);
+                    if (filters.blocks(entry.url, normalized.title) || filters.blocks(normalized.uri.toString(), normalized.title)) {
+                        discoveryStore.finishFrontier(entry.urlKey,false);
+                        continue;
+                    }
                     List<String> archivedCats = categoryArchiveStore.archiveToMatchingCategories(normalized);
                     DiscoveredVideo discovered = DiscoveredVideo.create(
                             seed.id, normalized, entry.contextText, scoreResult.reason, entry.score);
@@ -295,6 +306,7 @@ public final class DiscoveryEngine {
                     break;
                 }
                 ExtractedLink child = enrichContext(rawChild, parentContext);
+                if (filters.blocks(child.url, child.anchorText)) continue;
                 InterestMatcher.ScoreResult scoreResult = InterestMatcher.scoreLink(seed, child, learnedWeights);
                 if (scoreResult.blocked) {
                     continue;
