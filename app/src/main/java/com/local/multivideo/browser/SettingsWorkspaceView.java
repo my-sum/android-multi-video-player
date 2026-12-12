@@ -831,7 +831,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private void refreshBookmarksPage() {
         bookmarksListContainer.removeAllViews();
         List<BrowserPrefsStore.Bookmark> bookmarks = prefs.getBookmarks();
-        bookmarksHeaderTitle.setText(context.getString(R.string.settings_bookmarks) + " (" + bookmarks.size() + ")");
+        bookmarksHeaderTitle.setText(context.getString(R.string.settings_bookmarks_total, bookmarks.size()));
 
         if (bookmarks.isEmpty()) {
             TextView empty = text(context, 13, SECONDARY);

@@ -651,7 +651,7 @@ public final class CategoryArchiveView extends FrameLayout {
                 } else if (timeStr.isEmpty()) {
                     holder.meta.setText(host);
                 } else {
-                    holder.meta.setText(host + " · " + timeStr);
+                    holder.meta.setText(context.getString(R.string.metadata_pair, host, timeStr));
                 }
 
                 boolean inPlaylist = playlistStore.containsUri(source.uri);

@@ -367,7 +367,7 @@ public final class DiscoverySettingsView extends LinearLayout {
 
     private void renderSeedsList() {
         List<DiscoverySeed> seeds = configStore.getAll();
-        seedCountText.setText("共 " + seeds.size() + " 个初始母网页（策略：HTTP HTML）");
+        seedCountText.setText(context.getString(R.string.discovery_seeds_total, seeds.size()));
         seedsContainer.removeAllViews();
 
         if (seeds.isEmpty()) {

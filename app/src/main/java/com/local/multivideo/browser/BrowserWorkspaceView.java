@@ -1821,10 +1821,9 @@ public final class BrowserWorkspaceView extends LinearLayout {
             TextView sub = text(context, 10, SECONDARY);
             sub.setSingleLine();
             sub.setEllipsize(TextUtils.TruncateAt.END);
-            String videoTag = t.detectedVideos.isEmpty()
-                    ? ""
-                    : " · " + context.getString(R.string.browser_tab_videos_badge, t.detectedVideos.size());
-            sub.setText(formatDisplayHost(t.url) + videoTag);
+            String host = formatDisplayHost(t.url);
+            sub.setText(t.detectedVideos.isEmpty() ? host : context.getString(R.string.metadata_pair,
+                    host, context.getString(R.string.browser_tab_videos_badge, t.detectedVideos.size())));
             LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(MATCH, WRAP);
             subLp.topMargin = dp(context, 2);
             info.addView(sub, subLp);
@@ -2003,34 +2002,34 @@ public final class BrowserWorkspaceView extends LinearLayout {
         // Stepper 1: Target video count
         TextView countValue = text(context, 13, FOREGROUND);
         countValue.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        countValue.setText(targetCount[0] + " 个");
+        countValue.setText(context.getString(R.string.discovery_low_watermark_value, targetCount[0]));
         form.addView(buildCrawlStepperRow(
                 context.getString(R.string.browser_crawl_target_label),
                 countValue,
                 () -> {
                     targetCount[0] = Math.max(1, targetCount[0] - 1);
-                    countValue.setText(targetCount[0] + " 个");
+                    countValue.setText(context.getString(R.string.discovery_low_watermark_value, targetCount[0]));
                 },
                 () -> {
                     targetCount[0] = Math.min(15, targetCount[0] + 1);
-                    countValue.setText(targetCount[0] + " 个");
+                    countValue.setText(context.getString(R.string.discovery_low_watermark_value, targetCount[0]));
                 }),
                 spacedCrawlLp(12));
 
         // Stepper 2: Crawl depth
         TextView depthValue = text(context, 13, FOREGROUND);
         depthValue.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        depthValue.setText(maxDepth[0] + " 层");
+        depthValue.setText(context.getString(R.string.discovery_depth_value, maxDepth[0]));
         form.addView(buildCrawlStepperRow(
                 context.getString(R.string.browser_crawl_depth_label),
                 depthValue,
                 () -> {
                     maxDepth[0] = Math.max(DiscoverySeed.MIN_DEPTH, maxDepth[0] - 1);
-                    depthValue.setText(maxDepth[0] + " 层");
+                    depthValue.setText(context.getString(R.string.discovery_depth_value, maxDepth[0]));
                 },
                 () -> {
                     maxDepth[0] = Math.min(DiscoverySeed.MAX_DEPTH, maxDepth[0] + 1);
-                    depthValue.setText(maxDepth[0] + " 层");
+                    depthValue.setText(context.getString(R.string.discovery_depth_value, maxDepth[0]));
                 }),
                 spacedCrawlLp(8));
 

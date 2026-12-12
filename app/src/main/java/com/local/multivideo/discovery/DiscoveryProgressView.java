@@ -106,7 +106,7 @@ public final class DiscoveryProgressView extends LinearLayout {
     private void bindMetric(Metric metric, int value, int max) {
         int safeMax = Math.max(1, max);
         metric.bar.setProgress(clampPercent(Math.max(0, value) * 100 / safeMax), true);
-        metric.value.setText(Math.max(0, value) + "/" + Math.max(0, max));
+        metric.value.setText(context.getString(R.string.discovery_metric_value, Math.max(0, value), Math.max(0, max)));
     }
 
     private Metric addMetric(int labelRes) {
