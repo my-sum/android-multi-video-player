@@ -120,7 +120,11 @@ public final class MediaPreview {
         return new Cover(frame, metadata, duration);
     }
 
-    private static void preview(Context context, VideoSource source) {
+    public static void signature(Context c, VideoSource source, java.util.function.BiConsumer<Bitmap,Long> callback) {
+        load(c.getApplicationContext(), source, source.uri.toString(), cover -> callback.accept(cover.frame,cover.duration));
+    }
+
+    public static void preview(Context context, VideoSource source) {
         var http = new DefaultHttpDataSource.Factory().setDefaultRequestProperties(source.headers);
         var factory = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, http));
         ExoPlayer player = new ExoPlayer.Builder(context).setMediaSourceFactory(factory).build();

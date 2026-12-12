@@ -327,6 +327,11 @@ public final class SettingsWorkspaceView extends FrameLayout {
         dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
         dataCard.addView(buildNavRow(context.getString(R.string.task_history), text(context,12,ACCENT),
                 () -> com.local.multivideo.discovery.DiscoveryTasks.show(context)));
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+        dataCard.addView(buildNavRow(context.getString(R.string.duplicate_check), text(context,12,ACCENT),
+                () -> new AlertDialog.Builder(context).setMessage(R.string.duplicate_note)
+                        .setPositiveButton(R.string.confirm,(d,i) -> com.local.multivideo.discovery.DuplicateHints.show(context))
+                        .setNegativeButton(R.string.cancel,null).show()));
         content.addView(dataCard, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // Section 2: Browser settings

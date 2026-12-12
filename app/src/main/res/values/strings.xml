@@ -339,4 +339,6 @@
     <string name="filter_hint">每项用逗号或空格分隔。勾选分类会按其匹配词屏蔽。不影响待播和已存档视频，清空规则可恢复显示。</string>
     <string name="related_videos">相关推荐 · 从发现、分类与待播中查找</string>
     <string name="no_related">暂未找到相关视频。先添加更多视频、存入分类或使用自动发现。</string>
+    <string name="duplicate_check">查找相似视频</string>
+    <string name="duplicate_note">将检查待播、发现和分类，读取网络视频首帧可能消耗流量。结果仅供对比，不会自动删除。关闭窗口可停止后续读取。</string>
 </resources>
