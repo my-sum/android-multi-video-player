@@ -189,7 +189,11 @@ public final class PlaylistStore {
                 }
             }
             if (targetIndex >= 0) {
-                items.set(targetIndex, updated);
+                VideoSource previous = items.get(targetIndex);
+                if (oldUri != null && !oldUri.equals(previous.uri)) return false;
+                VideoSource collision = findByUri(updated.uri);
+                if (collision != null && collision != previous) return false;
+                items.set(targetIndex, previous.withRefreshedStream(updated));
                 persist();
                 changed = true;
             }

@@ -1132,14 +1132,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
         final String sourceId = expiredSource.id;
         final Uri oldUri = expiredSource.uri;
-        final String pageUrl = expiredSource.pageUrl;
         linkRefresher.refresh(pane, expiredSource, new VideoLinkRefresher.Callback() {
             @Override
             public void onRefreshed(VideoSource refreshedSource) {
-                playlistStore.updateSource(sourceId, oldUri, refreshedSource);
-                discoveryStore.updateRefreshedSource(expiredSource, refreshedSource);
-                categoryArchiveStore.updateRefreshedSourceByPageUrl(pageUrl, refreshedSource);
-                if (panes.contains(pane) && sourceId.equals(pane.getSource().id)) {
+                if (panes.contains(pane) && sourceId.equals(pane.getSource().id)
+                        && oldUri.equals(pane.getUri())) {
+                    VideoLinkRefresher.persistRefresh(context, expiredSource, refreshedSource);
                     pane.applyRefreshedSource(refreshedSource);
                     refreshSidebar();
                 }

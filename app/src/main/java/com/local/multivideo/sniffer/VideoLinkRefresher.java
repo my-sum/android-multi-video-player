@@ -6,6 +6,10 @@ import android.os.Handler;
 import android.os.Looper;
 
 import com.local.multivideo.core.VideoSource;
+import com.local.multivideo.archive.CategoryArchiveStore;
+import com.local.multivideo.discovery.DiscoveryStore;
+import com.local.multivideo.discovery.UrlNormalizer;
+import com.local.multivideo.player.PlaylistStore;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -217,34 +221,32 @@ public final class VideoLinkRefresher {
         return headers;
     }
 
-    private static VideoSource pickBestCandidate(VideoSource original, List<VideoSource> hits) {
-        if (hits == null || hits.isEmpty()) {
-            return null;
+    public static void persistRefresh(Context context, VideoSource original, VideoSource updated) {
+        if (original == null || updated == null || !original.id.equals(updated.id)
+                || !fingerprint(original).equals(fingerprint(updated))) {
+            return;
         }
-        String originalBadge = original == null ? "" : original.formatBadge();
-        Uri originalUri = original == null ? null : original.uri;
+        PlaylistStore.get(context).updateSource(original.id, original.uri, updated);
+        DiscoveryStore.get(context).updateRefreshedSource(original, updated);
+        CategoryArchiveStore.get(context).updateRefreshedSource(original, updated);
+    }
 
-        // 1. Prefer same stream format with a fresh (changed) URL.
+    private static String fingerprint(VideoSource source) {
+        return UrlNormalizer.normalizeMediaFingerprint(source.uri.toString());
+    }
+
+    // Never substitute the first same-format hit. A page may host unrelated streams.
+    private static VideoSource pickBestCandidate(VideoSource original, List<VideoSource> hits) {
+        if (original == null || hits == null || hits.isEmpty()) return null;
+        List<String> keys = new ArrayList<>();
         for (VideoSource hit : hits) {
-            if (hit != null && hit.uri != null
-                    && originalBadge.equals(hit.formatBadge())
-                    && !hit.uri.equals(originalUri)) {
-                return hit;
-            }
+            keys.add(hit == null || hit.uri == null || !hit.isNetwork() ? "" : fingerprint(hit));
         }
-        // 2. Otherwise prefer any candidate with a fresh (changed) URL (HLS/DASH are already prioritized).
-        for (VideoSource hit : hits) {
-            if (hit != null && hit.uri != null && !hit.uri.equals(originalUri)) {
-                return hit;
-            }
-        }
-        // 3. Fall back to the top candidate (URL may be unchanged while session/clearance cookies were refreshed).
-        for (VideoSource hit : hits) {
-            if (hit != null && hit.uri != null) {
-                return hit;
-            }
-        }
-        return null;
+        int index = RefreshMatch.unique(fingerprint(original), keys);
+        if (index < 0) return null;
+        VideoSource match = hits.get(index);
+        // A retry without a new address or credentials will repeat the same error.
+        return match.uri.equals(original.uri) && match.headers.equals(original.headers) ? null : match;
     }
 
     private void runOnMain(Runnable action) {
