@@ -280,7 +280,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                 changed = updateItemStatusLocked(target.id, DiscoveredVideo.Status.PLAYED);
             }
         }
-        if (interestStore != null && target.source != null) {
+        if (changed && interestStore != null && target.source != null) {
             interestStore.recordFeedback(
                     target.seedId, target.source.title, target.categoryContext,
                     InterestProfileStore.FeedbackType.PLAYED);
@@ -288,7 +288,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         if (changed) {
             notifyListeners();
         }
-        return true;
+        return changed;
     }
 
     public boolean promoteToPlaylist(String id, PlaylistStore playlistStore,
