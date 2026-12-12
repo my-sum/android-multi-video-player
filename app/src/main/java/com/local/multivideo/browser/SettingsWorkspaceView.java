@@ -324,6 +324,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
 
         dataCard.addView(buildDiscoveryRow(), new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+        dataCard.addView(buildNavRow(context.getString(R.string.task_history), text(context,12,ACCENT),
+                () -> com.local.multivideo.discovery.DiscoveryTasks.show(context)));
         content.addView(dataCard, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // Section 2: Browser settings

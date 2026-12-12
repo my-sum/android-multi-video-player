@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import com.local.multivideo.discovery.DiscoveryTasks;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -80,6 +81,7 @@ public final class BackgroundSniffService extends Service {
         try {
             context.startForegroundService(intent);
         } catch (IllegalStateException | SecurityException ignored) {
+            DiscoveryTasks.log(context,"分享","后台启动失败",url,null,null,true);
         }
     }
 
@@ -156,6 +158,7 @@ public final class BackgroundSniffService extends Service {
         updateProgressNotification();
 
         final SniffTask task = currentTask;
+        DiscoveryTasks.log(this,"分享","正在识别网页",task.url,null,null,false);
         sniffer.sniff(task.url, task.titleHint, task.headers, new PageVideoSniffer.Listener() {
             @Override
             public void onHitsUpdated(List<VideoSource> hits) {
@@ -176,6 +179,8 @@ public final class BackgroundSniffService extends Service {
                                 best.mimeType, best.headers, best.pageUrl, best.posterUrl, best.detectedAt);
                     }
                     boolean added = playlistStore.add(best, true);
+                    DiscoveryTasks.log(BackgroundSniffService.this,"分享",added ? "已加入待播" : "已在待播",
+                            task.url,null,null,false);
                     if (added) {
                         batchAddedCount++;
                         lastAddedTitle = best.title;
@@ -183,6 +188,8 @@ public final class BackgroundSniffService extends Service {
                         batchDuplicates++;
                     }
                 } else if (!task.autoCapture) {
+                    DiscoveryTasks.log(BackgroundSniffService.this,"分享",timedOut ? "识别超时" : "未找到视频",
+                            task.url,null,null,true);
                     batchFailedCount++;
                 }
                 currentTask = null;

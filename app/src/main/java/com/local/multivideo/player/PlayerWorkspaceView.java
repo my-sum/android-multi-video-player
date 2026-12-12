@@ -1220,6 +1220,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             @Override
             public void onRefreshFailed() {
                 if (panes.contains(pane) && sourceId.equals(pane.getSource().id)) {
+                    com.local.multivideo.discovery.DiscoveryTasks.recordRefreshFailure(context, expiredSource);
                     pane.onSourceRefreshFailed();
                 }
             }

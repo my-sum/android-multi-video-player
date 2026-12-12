@@ -329,4 +329,7 @@
     <string name="discovery_battery">未充电且电量低于 20% 时暂停</string>
     <string name="discovery_serial">每次只运行一个发现任务，逐页处理。条件不满足时保留队列，在条件恢复后可继续。限制不会中断正常播放。</string>
     <string name="limit_blocked">未满足网络或电量条件，请检查自动发现限制。</string>
+    <string name="retry_task">重试</string>
+    <string name="task_history">后台任务与失败记录</string>
+    <string name="clear_task_log">清空任务记录？不会取消正在进行的任务。</string>
 </resources>

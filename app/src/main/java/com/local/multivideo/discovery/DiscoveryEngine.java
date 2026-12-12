@@ -250,6 +250,8 @@ public final class DiscoveryEngine {
                 }
                 // Empty pages (including timeouts) get another chance in a later round.
                 discoveryStore.finishFrontier(entry.urlKey, best != null);
+                if (best == null) DiscoveryTasks.log(appContext, "发现", result.timedOut ? "页面识别超时" : "未识别到视频",
+                        entry.url, seed.id, null, true);
                 continue;
             }
 
@@ -275,6 +277,7 @@ public final class DiscoveryEngine {
             } catch (IOException error) {
                 if (!cancelled.get()) {
                     discoveryStore.finishFrontier(entry.urlKey, false);
+                    DiscoveryTasks.log(appContext,"发现","页面访问失败",entry.url,seed.id,null,true);
                 }
                 continue;
             }

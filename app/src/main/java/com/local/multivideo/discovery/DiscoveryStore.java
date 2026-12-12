@@ -633,6 +633,14 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         return next;
     }
 
+    synchronized void retryPage(String seedId, String pageUrl) {
+        ContentValues values = new ContentValues();
+        values.put("state", STATE_PENDING);
+        values.put("score", 1000);
+        getWritableDatabase().update(TABLE_FRONTIER, values, "url_key=? AND state=?",
+                new String[]{frontierKeyOf(seedId, pageUrl), STATE_FAILED});
+    }
+
     public synchronized void finishFrontier(String urlKey, boolean success) {
         if (urlKey == null || urlKey.isBlank()) {
             return;

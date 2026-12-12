@@ -157,6 +157,7 @@ public final class BackgroundDiscoveryService extends Service {
             return;
         }
         Intent intent = new Intent(context, BackgroundDiscoveryService.class);
+        DiscoveryLimits.prefs(context).edit().putBoolean("paused", true).apply();
         intent.setAction(ACTION_STOP);
         try {
             context.startService(intent);
@@ -191,6 +192,7 @@ public final class BackgroundDiscoveryService extends Service {
         final String seedId = intent == null ? null : intent.getStringExtra(EXTRA_SEED_ID);
         final boolean autoRefill = intent != null && intent.getBooleanExtra(EXTRA_AUTO_REFILL, false);
 
+        DiscoveryLimits.prefs(this).edit().putString("resume_seed", seedId == null ? "" : seedId).apply();
         worker.execute(() -> {
             DiscoveryEngine.RunOutcome outcome = new DiscoveryEngine.RunOutcome(0, 0, 0, true, null);
             try {
@@ -201,6 +203,9 @@ public final class BackgroundDiscoveryService extends Service {
                     }
                 });
             } finally {
+                DiscoveryTasks.log(this, "发现", (outcome.cancelled ? "暂停或中断" : "完成")
+                        + " · 访问 " + outcome.pagesVisited + " 页，新增 " + outcome.videosFound + " 个视频",
+                        null,seedId,null,false);
                 RUNNING.set(false);
                 if (!outcome.cancelled && outcome.videosFound > 0) {
                     postSummaryNotification(outcome);
