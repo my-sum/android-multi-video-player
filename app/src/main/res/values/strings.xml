@@ -324,4 +324,9 @@
     <string name="selected_total">已选 %1$d 项</string>
     <string name="removed_total">已移除 %1$d 项，未删除原视频文件。</string>
     <string name="bulk_delete_confirm">从相应分类中删除所有选中条目？</string>
+    <string name="limit_settings">自动发现 · 网络和电量限制</string>
+    <string name="discovery_wifi">仅使用 Wi-Fi 发现视频</string>
+    <string name="discovery_battery">未充电且电量低于 20% 时暂停</string>
+    <string name="discovery_serial">每次只运行一个发现任务，逐页处理。条件不满足时保留队列，在条件恢复后可继续。限制不会中断正常播放。</string>
+    <string name="limit_blocked">未满足网络或电量条件，请检查自动发现限制。</string>
 </resources>

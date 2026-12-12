@@ -93,6 +93,9 @@ public final class DiscoverySettingsView extends LinearLayout {
 
         content.addView(buildSectionLabel("补货策略与低水位"), sectionLabelLp(false));
         content.addView(buildStrategyCard(), new LayoutParams(MATCH, WRAP));
+        Button limits = button(context, R.string.limit_settings, false);
+        limits.setOnClickListener(v -> DiscoveryLimits.show(context));
+        content.addView(limits, new LayoutParams(MATCH, dp(context, 42)));
 
         content.addView(buildSectionLabel("初始母网页（按站点配置偏好）"), sectionLabelLp(true));
         content.addView(buildSeedsCard(), new LayoutParams(MATCH, WRAP));

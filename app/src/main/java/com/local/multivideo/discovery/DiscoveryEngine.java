@@ -171,6 +171,10 @@ public final class DiscoveryEngine {
                 && videosFound < targetVideos
                 && sniffsAttempted < settings.maxSniffsPerRun
                 && consecutiveEmptyPolls < seeds.size()) {
+            if (!DiscoveryLimits.allowed(appContext)) {
+                cancelled.set(true);
+                break;
+            }
             DiscoverySeed seed = seeds.get(seedIndex);
             seedIndex = (seedIndex + 1) % seeds.size();
 

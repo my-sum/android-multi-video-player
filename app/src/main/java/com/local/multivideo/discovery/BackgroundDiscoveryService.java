@@ -90,6 +90,12 @@ public final class BackgroundDiscoveryService extends Service {
         if (context == null) {
             return false;
         }
+        if (RUNNING.get()) return false;
+        DiscoveryLimits.prefs(context).edit().putBoolean("paused", false).apply();
+        if (!DiscoveryLimits.allowed(context)) {
+            android.widget.Toast.makeText(context, R.string.limit_blocked, android.widget.Toast.LENGTH_LONG).show();
+            return false;
+        }
         DiscoveryConfigStore config = DiscoveryConfigStore.get(context);
         if (seedId == null || seedId.isBlank()) {
             if (config.getEnabled().isEmpty()) {
@@ -117,7 +123,7 @@ public final class BackgroundDiscoveryService extends Service {
      * auto-refill is enabled, at least one seed is enabled, and unwatched count is below lowWatermark.
      */
     public static boolean triggerAutoRefillIfNeeded(Context context) {
-        if (context == null || RUNNING.get()) {
+        if (context == null || RUNNING.get() || !DiscoveryLimits.allowed(context)) {
             return false;
         }
         DiscoveryConfigStore configStore = DiscoveryConfigStore.get(context);
