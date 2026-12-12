@@ -150,7 +150,7 @@ public final class DiscoveryEngine {
                 : settings.categoryRevisitCooldownMs;
         Map<String, Map<String, Double>> weightsBySeed = new LinkedHashMap<>();
         for (DiscoverySeed seed : seeds) {
-            discoveryStore.seedFrontierIfNeeded(seed, rootCooldownMs);
+            configStore.prepareIfCurrent(seed, rootCooldownMs);
             weightsBySeed.put(seed.id, interestStore.getWeightsForSeed(seed.id));
         }
 
@@ -174,6 +174,10 @@ public final class DiscoveryEngine {
             DiscoverySeed seed = seeds.get(seedIndex);
             seedIndex = (seedIndex + 1) % seeds.size();
 
+            if (configStore.findById(seed.id) != seed) {
+                consecutiveEmptyPolls++;
+                continue;
+            }
             boolean canFetchMorePages = pagesVisited < settings.maxPagesPerRun;
             boolean canSniffMoreVideos = sniffsAttempted < settings.maxSniffsPerRun;
             DiscoveryStore.FrontierEntry entry = discoveryStore.pollNextFrontier(
@@ -206,6 +210,9 @@ public final class DiscoveryEngine {
                 if (madeNetworkRequest && !sleepRespectingCancel(settings.requestDelayMs)) {
                     break;
                 }
+                if (configStore.findById(seed.id) != seed) {
+                    continue;
+                }
                 madeNetworkRequest = true;
                 sniffsAttempted++;
 
@@ -217,6 +224,9 @@ public final class DiscoveryEngine {
                 VideoSource best = result.source;
                 if (cancelled.get()) {
                     break;
+                }
+                if (configStore.findById(seed.id) != seed) {
+                    continue;
                 }
                 if (best != null) {
                     VideoSource normalized = applyTitleFallback(best, entry.anchorText);
@@ -243,6 +253,9 @@ public final class DiscoveryEngine {
             if (madeNetworkRequest && !sleepRespectingCancel(settings.requestDelayMs)) {
                 break;
             }
+            if (configStore.findById(seed.id) != seed) {
+                continue;
+            }
             madeNetworkRequest = true;
             pagesVisited++;
 
@@ -265,6 +278,9 @@ public final class DiscoveryEngine {
                 break;
             }
 
+            if (configStore.findById(seed.id) != seed) {
+                continue;
+            }
             int nextDepth = entry.depth + 1;
             String parentContext = !extracted.pageTitle.isBlank() ? extracted.pageTitle : entry.anchorText;
             for (ExtractedLink rawChild : extracted.links) {
@@ -280,12 +296,10 @@ public final class DiscoveryEngine {
                     if (nextDepth <= seed.maxDepth
                             && scoreResult.shouldSniffVideo
                             && !discoveryStore.isPageSeen(child.url)) {
-                        discoveryStore.enqueueFrontierCandidate(
-                                seed.id, child, nextDepth, scoreResult.score, settings.categoryRevisitCooldownMs);
+                        configStore.enqueueIfCurrent(seed, child, nextDepth, scoreResult.score);
                     }
                 } else if (nextDepth < seed.maxDepth && scoreResult.shouldFollow) {
-                    discoveryStore.enqueueFrontierCandidate(
-                            seed.id, child, nextDepth, scoreResult.score, settings.categoryRevisitCooldownMs);
+                    configStore.enqueueIfCurrent(seed, child, nextDepth, scoreResult.score);
                 }
             }
             if (!cancelled.get()) {

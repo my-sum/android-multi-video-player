@@ -557,7 +557,6 @@ public final class DiscoverySettingsView extends LinearLayout {
         if (existing != null) {
             builder.setNeutralButton("删除", (dialog, which) -> {
                 configStore.removeById(existing.id);
-                discoveryStore.clearFrontierForSeed(existing.id);
                 interestStore.clearForSeed(existing.id);
                 Toast.makeText(context, R.string.discovery_seed_deleted, Toast.LENGTH_SHORT).show();
             });

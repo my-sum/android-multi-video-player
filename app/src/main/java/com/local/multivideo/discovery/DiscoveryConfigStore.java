@@ -124,11 +124,13 @@ public final class DiscoveryConfigStore {
     private static volatile DiscoveryConfigStore instance;
 
     private final SharedPreferences prefs;
+    private final DiscoveryStore discovery;
     private final List<DiscoverySeed> seeds = new ArrayList<>();
     private DiscoverySettings settings = DiscoverySettings.defaults();
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
 
     private DiscoveryConfigStore(Context appContext) {
+        this.discovery = DiscoveryStore.get(appContext);
         this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         load();
     }
@@ -217,6 +219,19 @@ public final class DiscoveryConfigStore {
         return null;
     }
 
+    /** Keep check and enqueue atomic with respect to replacing the seed while a fetch is in flight. */
+    synchronized void enqueueIfCurrent(DiscoverySeed seed, ExtractedLink link, int depth, double score) {
+        if (findById(seed.id) == seed) {
+            discovery.enqueueFrontierCandidate(seed.id, link, depth, score, settings.categoryRevisitCooldownMs);
+        }
+    }
+
+    synchronized void prepareIfCurrent(DiscoverySeed seed, long cooldownMs) {
+        if (findById(seed.id) == seed) {
+            discovery.seedFrontierIfNeeded(seed, cooldownMs);
+        }
+    }
+
     public boolean upsert(DiscoverySeed seed) {
         if (seed == null || !seed.isValid()) {
             return false;
@@ -230,6 +245,12 @@ public final class DiscoveryConfigStore {
                 }
             }
             if (existingIndex >= 0) {
+                DiscoverySeed old = seeds.get(existingIndex);
+                if (!old.startUrl.equals(seed.startUrl) || old.maxDepth != seed.maxDepth
+                        || !old.blockKeywords.equals(seed.blockKeywords)
+                        || !old.preferKeywords.equals(seed.preferKeywords)) {
+                    discovery.clearFrontierForSeed(seed.id);
+                }
                 seeds.set(existingIndex, seed);
             } else {
                 seeds.add(seed);
@@ -267,6 +288,7 @@ public final class DiscoveryConfigStore {
             for (int i = 0; i < seeds.size(); i++) {
                 if (seeds.get(i).id.equals(id)) {
                     seeds.remove(i);
+                    discovery.clearFrontierForSeed(id);
                     persist();
                     removed = true;
                     break;
