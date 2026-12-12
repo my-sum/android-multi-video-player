@@ -1137,7 +1137,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             @Override
             public void onRefreshed(VideoSource refreshedSource) {
                 playlistStore.updateSource(sourceId, oldUri, refreshedSource);
-                discoveryStore.updateRefreshedSourceByPageUrl(pageUrl, refreshedSource);
+                discoveryStore.updateRefreshedSource(expiredSource, refreshedSource);
                 categoryArchiveStore.updateRefreshedSourceByPageUrl(pageUrl, refreshedSource);
                 if (panes.contains(pane) && sourceId.equals(pane.getSource().id)) {
                     pane.applyRefreshedSource(refreshedSource);
