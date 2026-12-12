@@ -785,7 +785,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             int discCount = discoveryStore == null ? 0 : discoveryStore.getActiveCount();
             boolean hasSeeds = discoveryConfigStore != null && discoveryConfigStore.size() > 0;
             emptyPlaylistButton.setVisibility((plCount > 0 || discCount > 0 || hasSeeds) ? View.VISIBLE : View.GONE);
-            emptyPlaylistButton.setText(context.getString(R.string.open_playlist_count, plCount + discCount));
+            emptyPlaylistButton.setText(context.getString(R.string.queue_split_count, plCount, discCount));
         }
         callbacks.onPlayerChromeChanged();
     }
@@ -1345,8 +1345,11 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (item == null || item.source == null) {
             return;
         }
+        if (selectedPane == null && panes.size() >= CAPACITY && findPane(item.source) == null) {
+            offerReplacement(item.source, item, false);
+            return;
+        }
         handlePlaylistItemClick(item.source);
-        discoveryStore.markPlayed(item.id, interestProfileStore);
     }
 
     private void openDiscoveredInNewPane(DiscoveredVideo item) {
@@ -1354,7 +1357,55 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             return;
         }
         openSourceInNewPane(item.source);
-        discoveryStore.markPlayed(item.id, interestProfileStore);
+    }
+
+    @Override
+    public void onActualPlayback(VideoPane pane) {
+        if (!panes.contains(pane)) return;
+        for (DiscoveredVideo candidate : discoveryStore.getActiveItems()) {
+            if (candidate.source != null && candidate.source.id.equals(pane.getSource().id)
+                    && candidate.status == DiscoveredVideo.Status.UNWATCHED) {
+                discoveryStore.markPlayed(candidate.id, interestProfileStore);
+                break;
+            }
+        }
+    }
+
+    private VideoPane findPane(VideoSource source) {
+        for (VideoPane pane : panes) {
+            if (pane.getUri().equals(source.uri)) return pane;
+        }
+        return null;
+    }
+
+    private void offerReplacement(VideoSource source, DiscoveredVideo discovery, boolean playNow) {
+        List<VideoPane> targets = new ArrayList<>(panes);
+        String[] labels = new String[targets.size()];
+        for (int i = 0; i < targets.size(); i++) {
+            labels[i] = context.getString(R.string.replace_target_named, i + 1, targets.get(i).getTitle());
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
+                .setTitle(context.getString(R.string.full_choose_target, source.title))
+                .setItems(labels, (dialog, i) -> {
+                    VideoPane target = targets.get(i);
+                    if (!panes.contains(target)) return;
+                    replacePane(target, source, playNow);
+                    closeSidebar();
+                }).setNegativeButton(R.string.cancel, null);
+        if (discovery != null) {
+            builder.setNeutralButton(R.string.discovery_promote, (dialog, which) -> {
+                if (discoveryStore.promoteToPlaylist(discovery.id, playlistStore, interestProfileStore)
+                        && playlistStore.containsUri(source.uri)) toast(R.string.discovery_promoted_toast);
+            });
+        }
+        builder.show();
+    }
+
+    private void replacePane(VideoPane pane, VideoSource source, boolean playNow) {
+        linkRefresher.cancelForTag(pane);
+        pane.replaceSource(source);
+        if (playNow) pane.setPlaying(true);
+        refreshSidebar();
     }
 
     private void handleTriggerDiscoveryScan() {
@@ -1392,9 +1443,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
         if (selectedPane != null && panes.contains(selectedPane)) {
             int paneNum = panes.indexOf(selectedPane) + 1;
-            linkRefresher.cancelForTag(selectedPane);
-            selectedPane.replaceSource(source);
-            refreshSidebar();
+            replacePane(selectedPane, source, false);
             toast(R.string.replaced_pane_toast, paneNum);
         } else {
             openSourceInNewPane(source);
@@ -1405,8 +1454,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (source == null) {
             return;
         }
+        VideoPane existing = findPane(source);
+        if (existing != null) {
+            stage.bringChildToFront(existing.view);
+            closeSidebar();
+            return;
+        }
         if (panes.size() >= CAPACITY) {
-            toast(R.string.capacity_reached, CAPACITY);
+            offerReplacement(source, null, false);
             return;
         }
         List<VideoSource> single = new ArrayList<>(1);
