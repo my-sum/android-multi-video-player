@@ -317,6 +317,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     public void onConfigurationUpdated(boolean landscape, boolean compact) {
         this.landscape = landscape;
         this.compact = compact;
+        stage.post(this::arrangeIfAutomatic);
     }
 
     public void updateSafeInsets(int left, int top, int right, int bottom) {
@@ -739,6 +740,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             panel.addView(reset, new LinearLayout.LayoutParams(MATCH, dp(context, 36)));
         }
 
+        menuAction(panel, R.string.layout_title, this::chooseLayout);
         menuAction(panel, R.string.pt_tools, () -> playbackTools.show(selectedPane));
         menuAction(panel, R.string.canvas_library, () -> library.show(stageWidth, stageHeight));
         menuAction(panel, R.string.watch_history, this::showHistory);
@@ -746,7 +748,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         scroll.addView(panel);
         displayMenu = panelPopup(scroll, 236);
         int available = getHeight() - safeTop - toolbarHeight - dp(context, 26);
-        if (available > 0) displayMenu.setHeight(Math.min(available, dp(context, 568)));
+        if (available > 0) displayMenu.setHeight(Math.min(available, dp(context, 614)));
         displayMenu.setOnDismissListener(() -> displayMenu = null);
         displayMenu.showAsDropDown(anchor, 0, dp(context, 8), Gravity.END);
     }
@@ -874,14 +876,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 break;
             }
         }
-        if (allUnplacedFresh) {
+        if (allUnplacedFresh || panes.stream().allMatch(p -> !p.userAdjusted && !p.maximized && p.slotIndex >= 0)) {
             arrangeAllInSlots();
             return;
         }
         for (int index = 0; index < panes.size(); index++) {
             VideoPane pane = panes.get(index);
             if (pane.hasSavedRatios) {
-                float targetW = clampWidth(pane.aspectRatio, pane.savedWidthRatio * stageWidth);
+                float targetW = clamp(pane.savedWidthRatio * stageWidth, 1f, maxPaneWidth(pane.aspectRatio));
                 float targetH = targetW / pane.aspectRatio;
                 float targetX = clamp(pane.savedXRatio * stageWidth, 0f, Math.max(0f, stageWidth - targetW));
                 float targetY = clamp(pane.savedYRatio * stageHeight, 0f, Math.max(0f, stageHeight - targetH));
@@ -898,6 +900,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 pane.applyBounds(targetX, targetY, targetW);
             }
         }
+    }
+
+    private void arrangeIfAutomatic() {
+        if (panes.stream().noneMatch(p -> p.userAdjusted || p.maximized)) arrangeAllInSlots();
     }
 
     private void arrangeAllInSlots() {
@@ -917,8 +923,6 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     private void fitPaneIntoSlot(VideoPane pane, int slotIndex, int slotTotal) {
-        int columns = slotTotal >= 3 || (landscape && slotTotal == 2) ? 2 : 1;
-        int rows = (slotTotal + columns - 1) / columns;
         float gap = dp(context, 4);
 
         float areaLeft = showToolbar ? safeLeft : 0f;
@@ -928,22 +932,28 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         float areaW = Math.max(1f, areaRight - areaLeft);
         float areaH = Math.max(1f, areaBottom - areaTop);
 
-        float cellW = Math.max(1f, (areaW - gap * (columns - 1)) / columns);
-        float cellH = Math.max(1f, (areaH - gap * (rows - 1)) / rows);
-
-        int row = slotIndex / columns;
-        int col = slotIndex % columns;
-        int itemsInRow = (row == rows - 1) ? (slotTotal - row * columns) : columns;
-        float rowCellW = itemsInRow == 1 ? areaW : cellW;
-        float cellX = areaLeft + (itemsInRow == 1 ? 0f : col * (cellW + gap));
-        float cellY = areaTop + row * (cellH + gap);
-
-        float fitW = Math.min(rowCellW, cellH * pane.aspectRatio);
-        fitW = clampWidth(pane.aspectRatio, fitW);
+        float[] ratios = new float[panes.size()];
+        for (int i = 0; i < panes.size(); i++) ratios[i] = panes.get(i).aspectRatio;
+        CanvasLayout.Box box = CanvasLayout.cell(displayPreferences.getInt(layoutKey(), 0),
+                areaW, areaH, gap, slotIndex, slotTotal, ratios);
+        float fitW = Math.max(1f, Math.min(box.width(), box.height() * pane.aspectRatio));
         float fitH = fitW / pane.aspectRatio;
-        float x = clamp(cellX + (rowCellW - fitW) / 2f, 0f, Math.max(0f, stageWidth - fitW));
-        float y = clamp(cellY + (cellH - fitH) / 2f, 0f, Math.max(0f, stageHeight - fitH));
-        pane.applyBounds(x, y, fitW);
+        pane.applyBounds(areaLeft + box.x() + (box.width() - fitW) / 2,
+                areaTop + box.y() + (box.height() - fitH) / 2, fitW);
+    }
+
+    private String layoutKey() {
+        return landscape ? "canvas_landscape" : "canvas_portrait";
+    }
+
+    private void chooseLayout() {
+        String[] options = {"智能排列", "竖向单列", "一大多小", "紧凑四格", "均分网格"};
+        new AlertDialog.Builder(context).setTitle(R.string.layout_title)
+                .setSingleChoiceItems(options, displayPreferences.getInt(layoutKey(), 0), (d, index) -> {
+                    displayPreferences.edit().putInt(layoutKey(), index).apply();
+                    arrangeAllInSlots();
+                    d.dismiss();
+                }).setNegativeButton(R.string.cancel, null).show();
     }
 
     private void placeAdditionalPane(VideoPane pane, int index) {
@@ -991,7 +1001,9 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             return;
         }
         if (!pane.userAdjusted && pane.slotIndex >= 0 && pane.slotTotal > 0) {
-            fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
+            if (panes.stream().anyMatch(p -> p.userAdjusted || p.maximized))
+                fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
+            else arrangeAllInSlots();
             return;
         }
         float oldHeight = pane.view.getHeight() > 0 ? pane.view.getHeight() : pane.height();
@@ -1798,7 +1810,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (addedCount > 0) {
             updateStageChrome();
             if (stageWidth > 0 && stageHeight > 0) {
-                if (originalSize == 0) {
+                if (originalSize == 0 || panes.stream().noneMatch(p -> p.userAdjusted || p.maximized)) {
                     arrangeAllInSlots();
                 } else {
                     for (int index = originalSize; index < panes.size(); index++) {
@@ -1908,6 +1920,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         playbackTools.onPanesChanged();
         pane.stop();
         stage.removeView(pane.view);
+        arrangeIfAutomatic();
         updateStageChrome();
         refreshSidebar();
         onPlaybackChanged();
