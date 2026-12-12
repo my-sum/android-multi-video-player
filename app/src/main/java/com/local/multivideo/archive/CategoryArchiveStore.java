@@ -381,6 +381,36 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
         return inserted;
     }
 
+    /** Store a confirmed selection atomically and refresh the UI only once. */
+    public int archiveBatch(String categoryId, List<VideoSource> sources, boolean requireTitleMatch) {
+        int added = 0;
+        synchronized (this) {
+            VideoCategory category = findCategoryById(categoryId);
+            if (category == null || sources == null || sources.isEmpty()) return 0;
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (VideoSource source : sources) {
+                    String key = dedupeKeyOf(source);
+                    if (key.isEmpty()) continue;
+                    String keyword = requireTitleMatch ? category.matchTitle(source.title) : "";
+                    if (keyword != null && insertVideoLocked(db, categoryId, key,
+                            pageKeyOf(source.pageUrl), source.toJson().toString(),
+                            keyword, System.currentTimeMillis())) {
+                        added++;
+                    }
+                }
+                db.setTransactionSuccessful();
+            } catch (JSONException malformedSource) {
+                return 0;
+            } finally {
+                db.endTransaction();
+            }
+        }
+        if (added > 0) notifyListeners();
+        return added;
+    }
+
     public synchronized Set<String> getCategoryIdsContaining(VideoSource source) {
         if (source == null || source.uri == null) {
             return Collections.emptySet();

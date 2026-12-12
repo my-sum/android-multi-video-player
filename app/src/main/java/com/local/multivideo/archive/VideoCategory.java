@@ -52,7 +52,12 @@ public final class VideoCategory {
      * or {@code null} if auto-archiving is disabled or nothing matches.
      */
     public String findMatchingKeyword(String title) {
-        if (!autoArchiveEnabled || title == null || title.isBlank()) {
+        return autoArchiveEnabled ? matchTitle(title) : null;
+    }
+
+    /** An explicit scan uses the current keywords even for a manual-only category. */
+    public String matchTitle(String title) {
+        if (title == null || title.isBlank()) {
             return null;
         }
         String lowerTitle = title.toLowerCase(Locale.ROOT);

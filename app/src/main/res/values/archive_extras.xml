@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="archive_match_preview">「%1$s」匹配到 %2$d 个新视频</string>
+    <string name="archive_confirm_selection">存入所选</string>
+</resources>

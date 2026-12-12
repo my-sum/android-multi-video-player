@@ -35,9 +35,11 @@ import com.local.multivideo.player.PlaylistStore;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Full-screen Category Archive workspace embedded inside Settings:
@@ -728,32 +730,49 @@ public final class CategoryArchiveView extends FrameLayout {
         if (category == null) {
             return;
         }
-        int newlyArchived = 0;
+        Set<String> alreadySaved = new LinkedHashSet<>();
+        for (ArchivedVideo video : archiveStore.getVideosInCategory(category.id, "")) {
+            alreadySaved.add(CategoryArchiveStore.dedupeKeyOf(video.source));
+        }
+        List<VideoSource> candidates = new ArrayList<>(playlistStore.getAll());
         for (DiscoveredVideo item : discoveryStore.getActiveItems()) {
-            if (item == null || item.source == null) {
-                continue;
-            }
-            String matchedKw = category.findMatchingKeyword(item.source.title);
-            if (matchedKw != null && archiveStore.archiveToCategory(category.id, item.source, matchedKw)) {
-                newlyArchived++;
+            if (item != null && item.source != null) candidates.add(item.source);
+        }
+        List<VideoSource> matches = new ArrayList<>();
+        for (VideoSource source : candidates) {
+            if (category.matchTitle(source.title) != null
+                    && alreadySaved.add(CategoryArchiveStore.dedupeKeyOf(source))) {
+                matches.add(source);
             }
         }
-        for (VideoSource source : playlistStore.getAll()) {
-            if (source == null) {
-                continue;
-            }
-            String matchedKw = category.findMatchingKeyword(source.title);
-            if (matchedKw != null && archiveStore.archiveToCategory(category.id, source, matchedKw)) {
-                newlyArchived++;
-            }
-        }
-        if (newlyArchived > 0) {
-            Toast.makeText(context,
-                    context.getString(R.string.archive_scan_existing_done, newlyArchived),
-                    Toast.LENGTH_SHORT).show();
-        } else {
+        if (matches.isEmpty()) {
             Toast.makeText(context, R.string.archive_scan_existing_none, Toast.LENGTH_SHORT).show();
+            return;
         }
+        String[] labels = new String[matches.size()];
+        boolean[] selected = new boolean[matches.size()];
+        for (int i = 0; i < matches.size(); i++) {
+            VideoSource source = matches.get(i);
+            String file = source.uri.getLastPathSegment();
+            labels[i] = source.title + "\n" + context.getString(R.string.archive_matched_badge,
+                    category.matchTitle(source.title)) + (file == null ? "" : " · " + file);
+            selected[i] = true;
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(context.getString(R.string.archive_match_preview, category.name, matches.size()))
+                .setMultiChoiceItems(labels, selected, (dialog, which, checked) -> selected[which] = checked)
+                .setPositiveButton(R.string.archive_confirm_selection, (dialog, which) -> {
+                    List<VideoSource> chosen = new ArrayList<>();
+                    for (int i = 0; i < selected.length; i++) {
+                        if (selected[i]) chosen.add(matches.get(i));
+                    }
+                    if (chosen.isEmpty()) return;
+                    int added = archiveStore.archiveBatch(category.id, chosen, true);
+                    Toast.makeText(context, context.getString(R.string.archive_scan_existing_done, added),
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
     }
 
     // ---- Dialogs ----
