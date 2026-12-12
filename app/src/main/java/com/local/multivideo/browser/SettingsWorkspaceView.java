@@ -33,6 +33,9 @@ import android.widget.Toast;
 import com.local.multivideo.R;
 import com.local.multivideo.archive.CategoryArchiveStore;
 import com.local.multivideo.archive.CategoryArchiveView;
+import com.local.multivideo.cache.CacheManagerView;
+import com.local.multivideo.cache.VideoCacheKey;
+import com.local.multivideo.cache.VideoCacheStore;
 import com.local.multivideo.discovery.BackgroundDiscoveryService;
 import com.local.multivideo.discovery.DiscoveryConfigStore;
 import com.local.multivideo.discovery.DiscoveryEngine;
@@ -56,11 +59,11 @@ public final class SettingsWorkspaceView extends FrameLayout {
         void onArchivedVideoQueued(boolean openPlayerNow);
         void onExitSettingsToOrigin();
         boolean isShowBottomBar();
+        int getPaneLimit();
+        void onChoosePaneLimit();
         boolean isShowControls();
         boolean isShowTitles();
         boolean isSnapToEdges();
-        int getPaneLimit();
-        void onChoosePaneLimit();
         boolean isAlwaysShowResize();
         void onDisplaySettingChanged(boolean showBottomBar, boolean showControls,
                                      boolean showTitles, boolean snapToEdges, boolean alwaysShowResize);
@@ -82,6 +85,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private static final int PAGE_BOOKMARKS = 2;
     private static final int PAGE_DISCOVERY = 3;
     private static final int PAGE_ARCHIVE = 4;
+    private static final int PAGE_CACHE = 5;
 
     private final Context context;
     private final Callbacks callbacks;
@@ -89,6 +93,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private final DiscoveryConfigStore discoveryConfigStore;
     private final DiscoveryStore discoveryStore;
     private final CategoryArchiveStore archiveStore;
+    private final VideoCacheStore cacheStore;
 
     private int activePage = PAGE_MAIN;
     private boolean returnDirectlyToOrigin;
@@ -102,20 +107,23 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private TextView historyCountText;
     private TextView bookmarksCountText;
     private TextView archiveSummaryText;
+    private TextView cacheSummaryText;
     private TextView discoverySummaryText;
     private ProgressBar discoveryProgressBar;
     private TextView engineValueText;
+    private TextView paneLimitValue;
     private Switch desktopUaSwitch;
     private Switch adBlockSwitch;
     private Switch bottomBarSwitch;
     private Switch controlsSwitch;
     private Switch titlesSwitch;
     private Switch snapSwitch;
-    private TextView paneLimitValue;
     private Switch resizeSwitch;
     private boolean bindingSwitches;
     private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
             snapshot -> post(this::refreshDiscoverySummary);
+    private final VideoCacheStore.Listener cacheStatusListener =
+            () -> post(this::refreshCacheSummary);
 
     // Full-screen searchable History subpage
     private LinearLayout historyPage;
@@ -142,6 +150,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
     // Full-screen Category Archive subpage (overview -> category video list)
     private CategoryArchiveView archivePage;
 
+    // Full-screen Offline Cache Manager subpage
+    private CacheManagerView cachePage;
+
     public SettingsWorkspaceView(Context context, Callbacks callbacks) {
         super(context);
         this.context = context;
@@ -150,6 +161,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
         this.discoveryConfigStore = DiscoveryConfigStore.get(context);
         this.discoveryStore = DiscoveryStore.get(context);
         this.archiveStore = CategoryArchiveStore.get(context);
+        this.cacheStore = VideoCacheStore.get(context);
         setBackgroundColor(BACKGROUND);
 
         buildMainPage();
@@ -157,6 +169,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
         buildBookmarksPage();
         buildDiscoveryPage();
         buildArchivePage();
+        buildCachePage();
         showPage(PAGE_MAIN);
     }
 
@@ -172,6 +185,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
         }
         if (archivePage != null) {
             archivePage.updateSafeInsets(left, top, right);
+        }
+        if (cachePage != null) {
+            cachePage.updateSafeInsets(left, top, right);
         }
     }
 
@@ -195,6 +211,8 @@ public final class SettingsWorkspaceView extends FrameLayout {
             discoveryPage.refresh();
         } else if (activePage == PAGE_ARCHIVE && archivePage != null) {
             archivePage.refresh();
+        } else if (activePage == PAGE_CACHE && cachePage != null) {
+            cachePage.refresh();
         }
     }
 
@@ -226,6 +244,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
         if (activePage == PAGE_ARCHIVE && archivePage != null && archivePage.handleBackPressed()) {
             return true;
         }
+        if (activePage == PAGE_CACHE && cachePage != null && cachePage.handleBackPressed()) {
+            return true;
+        }
         if (activePage != PAGE_MAIN) {
             boolean exitToOrigin = returnDirectlyToOrigin;
             returnDirectlyToOrigin = false;
@@ -252,6 +273,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
         if (archivePage != null) {
             archivePage.setVisibility(page == PAGE_ARCHIVE ? VISIBLE : GONE);
         }
+        if (cachePage != null) {
+            cachePage.setVisibility(page == PAGE_CACHE ? VISIBLE : GONE);
+        }
         if (page == PAGE_MAIN) {
             refreshMainSummary();
         } else if (page == PAGE_HISTORY) {
@@ -265,6 +289,8 @@ public final class SettingsWorkspaceView extends FrameLayout {
             discoveryPage.refresh();
         } else if (page == PAGE_ARCHIVE && archivePage != null) {
             archivePage.resetToOverview();
+        } else if (page == PAGE_CACHE && cachePage != null) {
+            cachePage.refresh();
         }
     }
 
@@ -321,6 +347,16 @@ public final class SettingsWorkspaceView extends FrameLayout {
                 () -> {
                     returnDirectlyToOrigin = false;
                     showPage(PAGE_ARCHIVE);
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        cacheSummaryText = text(context, 12, ACCENT);
+        cacheSummaryText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        dataCard.addView(buildNavRow(context.getString(R.string.cache_manager_title), cacheSummaryText,
+                () -> {
+                    returnDirectlyToOrigin = false;
+                    showPage(PAGE_CACHE);
                 }), new LinearLayout.LayoutParams(MATCH, WRAP));
 
         dataCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
@@ -468,9 +504,11 @@ public final class SettingsWorkspaceView extends FrameLayout {
                 ? context.getString(R.string.archive_settings_empty_summary)
                 : context.getString(R.string.archive_settings_summary, catCount, archivedCount));
 
+        refreshCacheSummary();
         refreshDiscoverySummary();
 
         engineValueText.setText(prefs.getSearchEngineName());
+        paneLimitValue.setText(context.getString(R.string.pane_limit_value, callbacks.getPaneLimit()));
 
         bindingSwitches = true;
         desktopUaSwitch.setChecked(prefs.isDesktopUa());
@@ -487,13 +525,37 @@ public final class SettingsWorkspaceView extends FrameLayout {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
+        cacheStore.addListener(cacheStatusListener);
+        refreshCacheSummary();
         refreshDiscoverySummary();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         BackgroundDiscoveryService.removeStatusListener(discoveryStatusListener);
+        cacheStore.removeListener(cacheStatusListener);
         super.onDetachedFromWindow();
+    }
+
+    private void refreshCacheSummary() {
+        if (cacheSummaryText == null) {
+            return;
+        }
+        VideoCacheStore.CacheSummary summary = cacheStore.getSummary();
+        if (summary.activeCount > 0) {
+            cacheSummaryText.setText(context.getString(
+                    R.string.cache_manager_summary_active,
+                    summary.activeCount,
+                    summary.readyCount,
+                    VideoCacheKey.formatBytes(summary.totalBytes)));
+        } else if (summary.readyCount == 0 && summary.totalCount == 0) {
+            cacheSummaryText.setText(R.string.cache_manager_summary_empty);
+        } else {
+            cacheSummaryText.setText(context.getString(
+                    R.string.cache_manager_summary,
+                    summary.readyCount,
+                    VideoCacheKey.formatBytes(summary.totalBytes)));
+        }
     }
 
     /** Settings entry row for Auto Discovery: summary text plus a thin live bar while crawling. */
@@ -508,7 +570,6 @@ public final class SettingsWorkspaceView extends FrameLayout {
 
         LinearLayout trailing = column(context);
         discoverySummaryText = text(context, 12, ACCENT);
-        paneLimitValue.setText(context.getString(R.string.pane_limit_value, callbacks.getPaneLimit()));
         discoverySummaryText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         discoverySummaryText.setGravity(Gravity.END);
         trailing.addView(discoverySummaryText, new LinearLayout.LayoutParams(WRAP, WRAP));
@@ -577,6 +638,22 @@ public final class SettingsWorkspaceView extends FrameLayout {
         });
         archivePage.setVisibility(GONE);
         addView(archivePage, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    private void buildCachePage() {
+        cachePage = new CacheManagerView(context, new CacheManagerView.Callbacks() {
+            @Override
+            public void onBackToSettings() {
+                navigateBackFromSubpage();
+            }
+
+            @Override
+            public void onPlayCachedVideo(com.local.multivideo.core.VideoSource source) {
+                callbacks.onArchivedVideoQueued(true);
+            }
+        });
+        cachePage.setVisibility(GONE);
+        addView(cachePage, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
 
     // ---- Full-screen Searchable History Subpage ----

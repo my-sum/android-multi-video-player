@@ -27,6 +27,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.local.multivideo.R;
+import com.local.multivideo.cache.VideoCacheEntry;
+import com.local.multivideo.cache.VideoCacheStore;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.discovery.DiscoveredVideo;
@@ -79,6 +81,7 @@ public final class CategoryArchiveView extends FrameLayout {
 
     private final CategoryArchiveStore.Listener archiveListener = () -> post(this::refresh);
     private final PlaylistStore.Listener playlistListener = () -> post(this::refreshDetailIfVisible);
+    private final VideoCacheStore.Listener cacheListener = () -> post(this::refreshDetailIfVisible);
 
     private int safeLeft;
     private int safeTop;
@@ -130,6 +133,7 @@ public final class CategoryArchiveView extends FrameLayout {
         super.onAttachedToWindow();
         archiveStore.addListener(archiveListener);
         playlistStore.addListener(playlistListener);
+        VideoCacheStore.get(context).addListener(cacheListener);
         refresh();
     }
 
@@ -137,6 +141,7 @@ public final class CategoryArchiveView extends FrameLayout {
     protected void onDetachedFromWindow() {
         archiveStore.removeListener(archiveListener);
         playlistStore.removeListener(playlistListener);
+        VideoCacheStore.get(context).removeListener(cacheListener);
         super.onDetachedFromWindow();
     }
 
@@ -568,6 +573,15 @@ public final class CategoryArchiveView extends FrameLayout {
                     fmtLp.setMarginEnd(dp(context, 6));
                     metaRow.addView(formatPill, fmtLp);
 
+                    TextView cachePill = text(context, 10, SAVED_TEXT);
+                    cachePill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                    cachePill.setBackground(shape(context, SAVED_BG, 5, 0));
+                    cachePill.setPadding(dp(context, 5), dp(context, 1), dp(context, 5), dp(context, 1));
+                    cachePill.setVisibility(GONE);
+                    LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+                    cpLp.setMarginEnd(dp(context, 6));
+                    metaRow.addView(cachePill, cpLp);
+
                     TextView matchPill = text(context, 10, ACCENT);
                     matchPill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
                     matchPill.setSingleLine();
@@ -618,7 +632,7 @@ public final class CategoryArchiveView extends FrameLayout {
 
                     card.addView(actions, actLp);
                     wrapper.addView(card, new FrameLayout.LayoutParams(MATCH, WRAP));
-                    holder = new VideoHolder(titleView, formatPill, matchPill, metaText,
+                    holder = new VideoHolder(titleView, formatPill, cachePill, matchPill, metaText,
                             addPlaylistBtn, playNowBtn, deleteBtn);
                     holder.preview = preview;
                     wrapper.setTag(holder);
@@ -636,6 +650,22 @@ public final class CategoryArchiveView extends FrameLayout {
                                 categoryNames.getOrDefault(item.categoryId, ""), source.title)
                         : source.title);
                 holder.formatPill.setText(source.formatBadge());
+
+                VideoCacheEntry cacheEntry = source.isNetwork()
+                        ? VideoCacheStore.get(context).findBySource(source) : null;
+                if (cacheEntry != null && cacheEntry.isReadyOnDisk()) {
+                    holder.cachePill.setText(R.string.cache_badge_ready);
+                    holder.cachePill.setTextColor(SAVED_TEXT);
+                    holder.cachePill.setBackground(shape(context, SAVED_BG, 5, 0));
+                    holder.cachePill.setVisibility(VISIBLE);
+                } else if (cacheEntry != null && cacheEntry.status == VideoCacheEntry.Status.DOWNLOADING) {
+                    holder.cachePill.setText(context.getString(R.string.cache_badge_downloading, cacheEntry.progress));
+                    holder.cachePill.setTextColor(ACCENT);
+                    holder.cachePill.setBackground(shape(context, ACCENT_SOFT, 5, 0));
+                    holder.cachePill.setVisibility(VISIBLE);
+                } else {
+                    holder.cachePill.setVisibility(GONE);
+                }
 
                 if (!item.matchedKeyword.isEmpty()) {
                     holder.matchPill.setText(context.getString(R.string.archive_matched_badge, item.matchedKeyword));
@@ -959,16 +989,18 @@ public final class CategoryArchiveView extends FrameLayout {
         LinearLayout preview;
         final TextView title;
         final TextView formatPill;
+        final TextView cachePill;
         final TextView matchPill;
         final TextView meta;
         final Button addPlaylistBtn;
         final Button playNowBtn;
         final Button deleteBtn;
 
-        VideoHolder(TextView title, TextView formatPill, TextView matchPill, TextView meta,
+        VideoHolder(TextView title, TextView formatPill, TextView cachePill, TextView matchPill, TextView meta,
                     Button addPlaylistBtn, Button playNowBtn, Button deleteBtn) {
             this.title = title;
             this.formatPill = formatPill;
+            this.cachePill = cachePill;
             this.matchPill = matchPill;
             this.meta = meta;
             this.addPlaylistBtn = addPlaylistBtn;

@@ -39,6 +39,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 
 import com.local.multivideo.R;
+import com.local.multivideo.cache.VideoCacheStore;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.sniffer.VideoSniffer;
 
@@ -165,6 +166,8 @@ final class VideoPane {
     private boolean refreshingLink;
     private boolean refreshFailed;
     private boolean resumeAfterRefresh;
+    private boolean playingFromCache;
+    private boolean bypassCacheOnce;
     private boolean audible = true;
     private Boolean soloOverride;
     private int volumePercent = MAX_VOLUME;
@@ -919,24 +922,32 @@ final class VideoPane {
         if (player != null) {
             return;
         }
+        Uri cachedUri = (!bypassCacheOnce && source != null && source.isNetwork())
+                ? VideoCacheStore.get(context).resolvePlayableUri(source)
+                : null;
+        bypassCacheOnce = false;
+        playingFromCache = cachedUri != null;
+
         DefaultRenderersFactory renderers = new DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true);
         DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(15_000)
                 .setReadTimeoutMs(20_000);
-        Map<String, String> liveHeaders = VideoSniffer.resolveLiveHeaders(source);
-        if (!liveHeaders.isEmpty()) {
-            Map<String, String> props = new LinkedHashMap<>();
-            for (Map.Entry<String, String> entry : liveHeaders.entrySet()) {
-                if ("User-Agent".equalsIgnoreCase(entry.getKey())) {
-                    httpFactory.setUserAgent(entry.getValue());
-                } else {
-                    props.put(entry.getKey(), entry.getValue());
+        if (!playingFromCache) {
+            Map<String, String> liveHeaders = VideoSniffer.resolveLiveHeaders(source);
+            if (!liveHeaders.isEmpty()) {
+                Map<String, String> props = new LinkedHashMap<>();
+                for (Map.Entry<String, String> entry : liveHeaders.entrySet()) {
+                    if ("User-Agent".equalsIgnoreCase(entry.getKey())) {
+                        httpFactory.setUserAgent(entry.getValue());
+                    } else {
+                        props.put(entry.getKey(), entry.getValue());
+                    }
                 }
-            }
-            if (!props.isEmpty()) {
-                httpFactory.setDefaultRequestProperties(props);
+                if (!props.isEmpty()) {
+                    httpFactory.setDefaultRequestProperties(props);
+                }
             }
         }
         DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
@@ -983,17 +994,52 @@ final class VideoPane {
 
             @Override
             public void onPlayerError(PlaybackException error) {
-                if (player == current && !autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
+                if (player != current) {
+                    return;
+                }
+                if (playingFromCache) {
+                    // Local cached file may have been manually deleted; fall back to remote stream.
+                    long currentPos = Math.max(0L, player.getCurrentPosition());
+                    if (currentPos > 0L) {
+                        position = currentPos;
+                    }
+                    playWhenStarted = playWhenStarted || player.getPlayWhenReady();
+                    bypassCacheOnce = true;
+                    restartPlayerLocked();
+                    return;
+                }
+                if (source != null && source.isNetwork()
+                        && VideoCacheStore.get(context).resolvePlayableUri(source) != null) {
+                    // Cache finished while streaming; switch seamlessly to local offline cache.
+                    long currentPos = Math.max(0L, player.getCurrentPosition());
+                    if (currentPos > 0L) {
+                        position = currentPos;
+                    }
+                    playWhenStarted = playWhenStarted || player.getPlayWhenReady();
+                    restartPlayerLocked();
+                    return;
+                }
+                if (!autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
                     autoRefreshAttempted = true;
                     beginSourceRefresh(false);
                 }
             }
         });
         surface.setPlayer(player);
-        player.setMediaItem(source.toMediaItem(), position);
+        player.setMediaItem(playingFromCache ? source.toLocalMediaItem(cachedUri) : source.toMediaItem(), position);
         applyPlayRequest(playWhenStarted);
         player.prepare();
         updateControls();
+    }
+
+    private void restartPlayerLocked() {
+        if (player != null) {
+            surface.setPlayer(null);
+            ExoPlayer previous = player;
+            player = null;
+            previous.release();
+        }
+        start();
     }
 
     private void updateVideoAspectRatio(VideoSize videoSize) {

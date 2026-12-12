@@ -175,6 +175,24 @@ public final class VideoSource {
         return builder.build();
     }
 
+    @OptIn(markerClass = UnstableApi.class)
+    public MediaItem toLocalMediaItem(Uri localUri) {
+        if (localUri == null) {
+            return toMediaItem();
+        }
+        MediaItem.Builder builder = new MediaItem.Builder()
+                .setMediaId(id)
+                .setUri(localUri);
+        String lower = localUri.toString().toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".m3u8")) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8);
+        } else if (mimeType != null && !MimeTypes.APPLICATION_M3U8.equalsIgnoreCase(mimeType)
+                && !MimeTypes.APPLICATION_MPD.equalsIgnoreCase(mimeType)) {
+            builder.setMimeType(mimeType);
+        }
+        return builder.build();
+    }
+
     public Bundle toBundle() {
         Bundle b = new Bundle();
         b.putString("id", id);

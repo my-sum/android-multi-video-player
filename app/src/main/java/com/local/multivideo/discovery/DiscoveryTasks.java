@@ -11,6 +11,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import com.local.multivideo.R;
 import com.local.multivideo.MainActivity;
+import com.local.multivideo.cache.VideoCacheManager;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.sniffer.BackgroundSniffService;
 import com.local.multivideo.sniffer.VideoLinkRefresher;
@@ -71,6 +72,12 @@ public final class DiscoveryTasks {
                     Toast.makeText(c, "请检查来源与运行条件", Toast.LENGTH_SHORT).show();
             }
             case "分享" -> BackgroundSniffService.enqueue(c,page,null,Map.of());
+            case "缓存" -> {
+                VideoSource original = VideoSource.fromJson(event.optJSONObject("source"));
+                if (original == null) return;
+                VideoCacheManager.requestCache(c, java.util.Collections.singletonList(original), false);
+                Toast.makeText(c, R.string.cache_badge_queued, Toast.LENGTH_SHORT).show();
+            }
             case "刷新" -> {
                 VideoSource original = VideoSource.fromJson(event.optJSONObject("source"));
                 if (original == null) return;

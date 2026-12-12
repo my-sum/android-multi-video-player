@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
+import com.local.multivideo.cache.VideoCacheManager;
 import com.local.multivideo.core.VideoSource;
 
 import org.json.JSONArray;
@@ -29,6 +30,7 @@ public final class PlaylistStore {
 
     private static volatile PlaylistStore instance;
 
+    private final Context appContext;
     private final SharedPreferences prefs;
     private final List<VideoSource> items = new ArrayList<>();
     private final LinkedHashSet<String> pendingStageIds = new LinkedHashSet<>();
@@ -37,7 +39,8 @@ public final class PlaylistStore {
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
 
     private PlaylistStore(Context appContext) {
-        this.prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this.appContext = appContext.getApplicationContext();
+        this.prefs = this.appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         load();
     }
 
@@ -115,6 +118,7 @@ public final class PlaylistStore {
         }
         if (changed) {
             notifyListeners();
+            VideoCacheManager.onSourcesAddedToPlaylist(appContext, Collections.singletonList(source));
         }
         return true;
     }
@@ -142,6 +146,9 @@ public final class PlaylistStore {
             }
         }
         notifyListeners();
+        if (newlyAdded) {
+            VideoCacheManager.onSourcesAddedToPlaylist(appContext, Collections.singletonList(source));
+        }
         return newlyAdded;
     }
 
@@ -164,6 +171,7 @@ public final class PlaylistStore {
         }
         if (!added.isEmpty()) {
             notifyListeners();
+            VideoCacheManager.onSourcesAddedToPlaylist(appContext, added);
         }
         return added;
     }

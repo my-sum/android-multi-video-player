@@ -5,6 +5,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
+import com.local.multivideo.cache.VideoCacheManager;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.archive.CategoryArchiveStore;
 import com.local.multivideo.discovery.DiscoveryStore;
@@ -229,6 +230,7 @@ public final class VideoLinkRefresher {
         PlaylistStore.get(context).updateSource(original.id, original.uri, updated);
         DiscoveryStore.get(context).updateRefreshedSource(original, updated);
         CategoryArchiveStore.get(context).updateRefreshedSource(original, updated);
+        VideoCacheManager.onLinkRefreshed(context, original, updated);
     }
 
     private static String fingerprint(VideoSource source) {

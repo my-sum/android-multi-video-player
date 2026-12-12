@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.PlayerView;
 import com.local.multivideo.R;
+import com.local.multivideo.cache.VideoCacheStore;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -156,8 +157,16 @@ public final class MediaPreview {
         long duration = 0;
         String metadata = "";
         try (MediaMetadataRetriever reader = new MediaMetadataRetriever()) {
-            if (source.isNetwork()) reader.setDataSource(source.uri.toString(), source.headers);
-            else reader.setDataSource(ctx, source.uri);
+            android.net.Uri localUri = source.isNetwork()
+                    ? VideoCacheStore.get(ctx).resolvePlayableUri(source)
+                    : null;
+            if (localUri != null && !localUri.toString().toLowerCase(java.util.Locale.ROOT).endsWith(".m3u8")) {
+                reader.setDataSource(ctx, localUri);
+            } else if (source.isNetwork()) {
+                reader.setDataSource(source.uri.toString(), source.headers);
+            } else {
+                reader.setDataSource(ctx, source.uri);
+            }
             String time = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             String width = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
             String height = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
@@ -176,6 +185,9 @@ public final class MediaPreview {
     }
 
     public static void preview(Context context, VideoSource source) {
+        android.net.Uri localUri = source.isNetwork()
+                ? VideoCacheStore.get(context).resolvePlayableUri(source)
+                : null;
         var http = new DefaultHttpDataSource.Factory().setDefaultRequestProperties(source.headers);
         var factory = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, http));
         ExoPlayer player = new ExoPlayer.Builder(context).setMediaSourceFactory(factory).build();
@@ -184,7 +196,7 @@ public final class MediaPreview {
         surface.setPlayer(player);
         surface.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
         player.setVolume(0f);
-        player.setMediaItem(source.toMediaItem());
+        player.setMediaItem(localUri != null ? source.toLocalMediaItem(localUri) : source.toMediaItem());
         AlertDialog dialog = new AlertDialog.Builder(context).setTitle(source.title)
                 .setView(surface).setNegativeButton(R.string.overlay_close, null).create();
         Runnable close = dialog::dismiss;

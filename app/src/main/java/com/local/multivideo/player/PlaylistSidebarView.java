@@ -21,6 +21,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.local.multivideo.R;
+import com.local.multivideo.cache.VideoCacheEntry;
+import com.local.multivideo.cache.VideoCacheKey;
+import com.local.multivideo.cache.VideoCacheManager;
+import com.local.multivideo.cache.VideoCacheStore;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.core.MediaPreview;
 import com.local.multivideo.discovery.DiscoveredVideo;
@@ -37,6 +41,8 @@ final class PlaylistSidebarView extends LinearLayout {
 
     private static final int PLAYED_BADGE_BG = 0xffe9f7ef;
     private static final int PLAYED_BADGE_TEXT = 0xff1e9e5a;
+    private static final int WAIT_WIFI_BG = 0xfffff5e6;
+    private static final int WAIT_WIFI_TEXT = 0xffc97800;
     private static final int DISMISS_BG = 0xfffff0f0;
     private static final int DISMISS_TEXT = 0xffd63b3b;
 
@@ -586,6 +592,18 @@ final class PlaylistSidebarView extends LinearLayout {
         pillLp.setMarginEnd(dp(ctx, 5));
         metaRow.addView(formatPill, pillLp);
 
+        if (source.isNetwork()) {
+            VideoCacheEntry cacheEntry = VideoCacheStore.get(ctx).findBySource(source);
+            if (cacheEntry != null) {
+                TextView cachePill = buildCacheBadge(ctx, source, cacheEntry);
+                if (cachePill != null) {
+                    LayoutParams cpLp = new LayoutParams(WRAP, WRAP);
+                    cpLp.setMarginEnd(dp(ctx, 5));
+                    metaRow.addView(cachePill, cpLp);
+                }
+            }
+        }
+
         if (matchReason != null && !matchReason.isBlank()) {
             TextView reasonPill = text(ctx, 10, ACCENT);
             reasonPill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -632,6 +650,57 @@ final class PlaylistSidebarView extends LinearLayout {
             metaRow.addView(hostView, new LayoutParams(0, WRAP, 1f));
         }
         return metaRow;
+    }
+
+    private TextView buildCacheBadge(Context ctx, VideoSource source, VideoCacheEntry entry) {
+        TextView pill = text(ctx, 10, SECONDARY);
+        pill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        pill.setPadding(dp(ctx, 5), dp(ctx, 1), dp(ctx, 5), dp(ctx, 1));
+        switch (entry.status) {
+            case READY -> {
+                String label = entry.bytesDownloaded > 0L
+                        ? ctx.getString(R.string.cache_badge_ready_size, VideoCacheKey.formatBytes(entry.bytesDownloaded))
+                        : ctx.getString(R.string.cache_badge_ready);
+                pill.setText(label);
+                pill.setTextColor(PLAYED_BADGE_TEXT);
+                pill.setBackground(shape(ctx, PLAYED_BADGE_BG, 5, 0));
+            }
+            case DOWNLOADING -> {
+                pill.setText(ctx.getString(R.string.cache_badge_downloading, entry.progress));
+                pill.setTextColor(ACCENT);
+                pill.setBackground(shape(ctx, ACCENT_SOFT, 5, 0));
+            }
+            case QUEUED -> {
+                pill.setText(R.string.cache_badge_queued);
+                pill.setTextColor(ACCENT);
+                pill.setBackground(shape(ctx, ACCENT_SOFT, 5, 0));
+            }
+            case WAITING_WIFI -> {
+                pill.setText(R.string.cache_badge_waiting_wifi);
+                pill.setTextColor(WAIT_WIFI_TEXT);
+                pill.setBackground(shape(ctx, WAIT_WIFI_BG, 5, 0));
+                pill.setOnClickListener(v -> VideoCacheManager.requestCache(
+                        ctx, Collections.singletonList(source), false));
+            }
+            case FAILED -> {
+                pill.setText(R.string.cache_badge_failed);
+                pill.setTextColor(DISMISS_TEXT);
+                pill.setBackground(shape(ctx, DISMISS_BG, 5, 0));
+                pill.setOnClickListener(v -> VideoCacheManager.requestCache(
+                        ctx, Collections.singletonList(source), false));
+            }
+            case PAUSED -> {
+                pill.setText(R.string.cache_badge_paused);
+                pill.setTextColor(SECONDARY);
+                pill.setBackground(shape(ctx, PANEL, 5, BORDER));
+                pill.setOnClickListener(v -> VideoCacheManager.requestCache(
+                        ctx, Collections.singletonList(source), false));
+            }
+            case SKIPPED -> {
+                return null;
+            }
+        }
+        return pill;
     }
 
     private LayoutParams metaRowLp(Context ctx) {

@@ -43,6 +43,8 @@ import androidx.media3.common.util.UnstableApi;
 
 import com.local.multivideo.browser.BrowserWorkspaceView;
 import com.local.multivideo.browser.SettingsWorkspaceView;
+import com.local.multivideo.cache.VideoCacheManager;
+import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.discovery.BackgroundDiscoveryService;
 import com.local.multivideo.player.PlayerWorkspaceView;
 import com.local.multivideo.player.PlaylistStore;
@@ -57,7 +59,8 @@ import java.util.LinkedHashSet;
 public final class MainActivity extends Activity
         implements BrowserWorkspaceView.Callbacks,
         PlayerWorkspaceView.Callbacks,
-        SettingsWorkspaceView.Callbacks {
+        SettingsWorkspaceView.Callbacks,
+        VideoCacheManager.CellularPromptHost {
     private static final int MODE_BROWSER = 0;
     private static final int MODE_PLAYER = 1;
     private static final int MODE_SETTINGS = 2;
@@ -122,6 +125,8 @@ public final class MainActivity extends Activity
     private String browserRawUrl = "";
     private int browserTabCount = 1;
     private int settingsReturnMode = MODE_BROWSER;
+    private android.app.AlertDialog cellularCacheDialog;
+    private final java.util.List<VideoSource> pendingCellularSources = new java.util.ArrayList<>();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -136,6 +141,7 @@ public final class MainActivity extends Activity
         displayPreferences = getSharedPreferences("display", MODE_PRIVATE);
         showBottomBar = displayPreferences.getBoolean(SHOW_BOTTOM_BAR, true);
         playlistStore = PlaylistStore.get(this);
+        VideoCacheManager.registerNetworkWatcher(this);
 
         Configuration config = getResources().getConfiguration();
         boolean landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE;
@@ -192,15 +198,72 @@ public final class MainActivity extends Activity
         }
         applyImmersiveSystemBars();
         syncAppModeUi();
+        VideoCacheManager.setCellularPromptHost(this);
+        VideoCacheManager.resumeWaitingIfOnWifi(this);
         BackgroundDiscoveryService.triggerAutoRefillIfNeeded(this);
     }
 
     @Override
     protected void onPause() {
+        VideoCacheManager.clearCellularPromptHost(this);
+        if (cellularCacheDialog != null && cellularCacheDialog.isShowing()) {
+            cellularCacheDialog.dismiss();
+            cellularCacheDialog = null;
+            pendingCellularSources.clear();
+        }
         if (browserWorkspace != null) {
             browserWorkspace.onHostPause();
         }
         super.onPause();
+    }
+
+    @Override
+    public void onPromptCellularCache(java.util.List<VideoSource> pendingSources) {
+        if (isFinishing() || isDestroyed() || pendingSources == null || pendingSources.isEmpty()) {
+            return;
+        }
+        for (VideoSource src : pendingSources) {
+            boolean exists = false;
+            for (VideoSource cur : pendingCellularSources) {
+                if (cur.uri.equals(src.uri)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                pendingCellularSources.add(src);
+            }
+        }
+        if (pendingCellularSources.isEmpty()) {
+            return;
+        }
+        if (cellularCacheDialog != null && cellularCacheDialog.isShowing()) {
+            cellularCacheDialog.dismiss();
+        }
+        final java.util.List<VideoSource> snapshot = new java.util.ArrayList<>(pendingCellularSources);
+        String message = snapshot.size() == 1
+                ? getString(R.string.cache_cellular_message_one, snapshot.get(0).title)
+                : getString(R.string.cache_cellular_message_many, snapshot.size());
+        cellularCacheDialog = new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.cache_cellular_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.cache_cellular_use_data, (d, w) -> {
+                    pendingCellularSources.clear();
+                    VideoCacheManager.approveCellularCache(this, snapshot);
+                })
+                .setNeutralButton(R.string.cache_cellular_wait_wifi, (d, w) -> {
+                    pendingCellularSources.clear();
+                    VideoCacheManager.keepWaitingForWifi(this, snapshot);
+                })
+                .setNegativeButton(R.string.cache_cellular_skip, (d, w) -> {
+                    pendingCellularSources.clear();
+                    VideoCacheManager.declineCellularCache(this, snapshot);
+                })
+                .setOnCancelListener(d -> {
+                    pendingCellularSources.clear();
+                    VideoCacheManager.keepWaitingForWifi(this, snapshot);
+                })
+                .show();
     }
 
     @Override
@@ -903,6 +966,16 @@ public final class MainActivity extends Activity
     }
 
     @Override
+    public int getPaneLimit() {
+        return playerWorkspace.getCapacity();
+    }
+
+    @Override
+    public void onChoosePaneLimit() {
+        playerWorkspace.showCapacityDialog(settingsWorkspace::refresh);
+    }
+
+    @Override
     public boolean isShowControls() {
         return playerWorkspace == null || playerWorkspace.isShowControls();
     }
@@ -932,13 +1005,3 @@ public final class MainActivity extends Activity
         }
     }
 }
-    public int getPaneLimit() {
-        return playerWorkspace.getCapacity();
-    }
-
-    @Override
-    public void onChoosePaneLimit() {
-        playerWorkspace.showCapacityDialog(settingsWorkspace::refresh);
-    }
-
-    @Override
