@@ -413,6 +413,24 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         return matched != null && updateRefreshedSource(rowId, matched.withRefreshedStream(refreshed));
     }
 
+    public void hideSelected(List<DiscoveredVideo> selected, boolean undo) {
+        synchronized (this) {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (DiscoveredVideo item : selected) {
+                    ContentValues values = new ContentValues();
+                    values.put("status", undo ? item.status.name() : DiscoveredVideo.Status.DISMISSED.name());
+                    values.put("updated_at", System.currentTimeMillis());
+                    db.update(TABLE_ITEMS, values, "id=? AND status=?", new String[]{item.id,
+                            undo ? DiscoveredVideo.Status.DISMISSED.name() : item.status.name()});
+                }
+                db.setTransactionSuccessful();
+            } finally { db.endTransaction(); }
+        }
+        notifyListeners();
+    }
+
     public void clearActiveItems() {
         boolean hadActive;
         synchronized (this) {

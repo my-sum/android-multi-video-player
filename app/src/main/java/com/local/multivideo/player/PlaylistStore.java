@@ -207,6 +207,31 @@ public final class PlaylistStore {
         return changed;
     }
 
+    /** Return an undo operation that restores prior positions without discarding new arrivals. */
+    public Runnable removeSelected(List<VideoSource> selected) {
+        List<VideoSource> before = getAll();
+        Set<String> ids = new LinkedHashSet<>();
+        for (VideoSource item : selected) ids.add(item.id);
+        synchronized (this) {
+            items.removeIf(item -> ids.contains(item.id));
+            pendingStageIds.removeAll(ids);
+            playNow.removeAll(ids);
+            persist();
+        }
+        notifyListeners();
+        return () -> {
+            synchronized (this) {
+                for (int i = 0; i < before.size(); i++) {
+                    VideoSource item = before.get(i);
+                    if (ids.contains(item.id) && !containsUri(item.uri) && findById(item.id) == null)
+                        items.add(Math.min(i, items.size()), item);
+                }
+                persist();
+            }
+            notifyListeners();
+        };
+    }
+
     public boolean removeById(String id) {
         boolean removed = false;
         synchronized (this) {

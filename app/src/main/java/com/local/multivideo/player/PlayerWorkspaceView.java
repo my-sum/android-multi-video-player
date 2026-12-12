@@ -1254,7 +1254,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
             @Override
             public void onRemoveItem(VideoSource source) {
-                playlistStore.removeById(source.id);
+                showUndo(1, playlistStore.removeSelected(List.of(source)));
             }
 
             @Override
@@ -1265,6 +1265,11 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             @Override
             public void onMoveItem(int fromIndex, int toIndex) {
                 playlistStore.move(fromIndex, toIndex);
+            }
+
+            @Override
+            public void onBatch(boolean discovered) {
+                chooseBatch(discovered);
             }
 
             @Override
@@ -1530,8 +1535,9 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 .setTitle(R.string.playlist_clear)
                 .setMessage(R.string.discovery_clear_list_confirm)
                 .setPositiveButton(R.string.confirm, (dialog, which) -> {
-                    discoveryStore.clearActiveItems();
-                    toast(R.string.discovery_list_cleared);
+                    List<DiscoveredVideo> items = discoveryStore.getActiveItems();
+                    discoveryStore.hideSelected(items, false);
+                    showUndo(items.size(), () -> discoveryStore.hideSelected(items, true));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
@@ -1574,13 +1580,63 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
     }
 
+    private void showUndo(int count, Runnable undo) {
+        new AlertDialog.Builder(context).setMessage(context.getString(R.string.removed_total, count))
+                .setPositiveButton(R.string.undo, (d, w) -> undo.run())
+                .setNegativeButton(R.string.overlay_close, null).show();
+    }
+
+    private void chooseBatch(boolean auto) {
+        List<DiscoveredVideo> found = auto ? discoveryStore.getActiveItems() : List.of();
+        List<VideoSource> all = new ArrayList<>();
+        if (auto) for (DiscoveredVideo item : found) all.add(item.source);
+        else all.addAll(playlistStore.getAll());
+        if (all.isEmpty()) { toast(R.string.playlist_empty); return; }
+        String[] labels = all.stream().map(s -> s.title + " · " + s.uri.getLastPathSegment()).toArray(String[]::new);
+        boolean[] checked = new boolean[labels.length];
+        Runnable next = () -> {
+            List<VideoSource> sources = new ArrayList<>();
+            List<DiscoveredVideo> selected = new ArrayList<>();
+            for (int i = 0; i < checked.length; i++) if (checked[i]) {
+                sources.add(all.get(i));
+                if (auto) selected.add(found.get(i));
+            }
+            if (sources.isEmpty()) return;
+            String[] actions = auto ? new String[]{"批量存分类", "从发现移除", "转入待播"}
+                    : new String[]{"批量存分类", "从待播移除"};
+            new AlertDialog.Builder(context).setTitle(context.getString(R.string.selected_total, sources.size()))
+                    .setItems(actions, (d, choice) -> {
+                        if (choice == 0) {
+                            List<VideoCategory> categories = categoryArchiveStore.getCategories();
+                            if (categories.isEmpty()) { toast(R.string.archive_pick_categories_empty); return; }
+                            new AlertDialog.Builder(context).setTitle(R.string.archive_pick_categories_title)
+                                    .setItems(categories.stream().map(c -> c.name).toArray(String[]::new),
+                                            (a,i) -> toast(R.string.archive_scan_existing_done,
+                                                    categoryArchiveStore.archiveBatch(categories.get(i).id, sources, false)))
+                                    .setNegativeButton(R.string.cancel, null).show();
+                        } else if (choice == 2) {
+                            for (DiscoveredVideo item : selected)
+                                discoveryStore.promoteToPlaylist(item.id, playlistStore, interestProfileStore);
+                        } else if (auto) {
+                            discoveryStore.hideSelected(selected, false);
+                            showUndo(selected.size(), () -> discoveryStore.hideSelected(selected, true));
+                        } else showUndo(sources.size(), playlistStore.removeSelected(sources));
+                    }).setNegativeButton(R.string.cancel, null).show();
+        };
+        new AlertDialog.Builder(context).setTitle(R.string.bulk_manage)
+                .setMultiChoiceItems(labels, checked, (d,i,value) -> checked[i] = value)
+                .setPositiveButton(R.string.confirm, (d,w) -> next.run())
+                .setNeutralButton(R.string.select_all, (d,w) -> { java.util.Arrays.fill(checked, true); next.run(); })
+                .setNegativeButton(R.string.cancel, null).show();
+    }
+
     private void confirmClearPlaylist() {
         new AlertDialog.Builder(context)
                 .setTitle(R.string.playlist_clear)
                 .setMessage(R.string.playlist_clear_confirm)
                 .setPositiveButton(R.string.confirm, (dialog, which) -> {
-                    playlistStore.clear();
-                    toast(R.string.playlist_cleared);
+                    List<VideoSource> items = playlistStore.getAll();
+                    showUndo(items.size(), playlistStore.removeSelected(items));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();

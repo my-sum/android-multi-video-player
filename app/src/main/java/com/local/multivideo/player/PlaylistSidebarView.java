@@ -47,6 +47,7 @@ final class PlaylistSidebarView extends LinearLayout {
         void onArchiveToCategory(VideoSource source);
         void onMoveItem(int fromIndex, int toIndex);
         void onClearPlaylist();
+        void onBatch(boolean discovered);
         void onOpenWebBrowser();
         void onOpenLocalPicker();
         void onCloseSidebar();
@@ -257,6 +258,11 @@ final class PlaylistSidebarView extends LinearLayout {
         LinearLayout footer = row(context);
         footer.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
         footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        Button batch = button(context, R.string.bulk_manage, false);
+        batch.setOnClickListener(v -> callbacks.onBatch(activeTab == TAB_DISCOVERY));
+        batch.setTextSize(12);
+        batch.setPadding(dp(context, 5), 0, dp(context, 5), 0);
+        footer.addView(batch, new LayoutParams(0, dp(context, 34), 1f));
         clearButton = button(context, R.string.playlist_clear, false);
         clearButton.setOnClickListener(v -> {
             if (activeTab == TAB_MANUAL) {
