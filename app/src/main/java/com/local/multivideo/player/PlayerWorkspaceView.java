@@ -128,6 +128,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private final StageSnapHelper.SnapGuideView snapGuide;
     private final LinearLayout empty;
     private Button emptyPlaylistButton;
+    private Button emptyPlayTogether;
     private final LinearLayout floatingToolbar;
     private Button add;
     private ImageButton playlistButton;
@@ -403,6 +404,16 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         updateAudioFocus();
         updateStageChrome();
         refreshSidebar();
+    }
+
+    /** For direct player shortcuts only. Explicit single-video requests keep their own selection. */
+    public void openPlaylistCanvas(boolean playTogether) {
+        closeSidebar();
+        if ((panes.isEmpty() || playTogether) && panes.size() < CAPACITY) {
+            // A saved queue can outlive its one-shot pending stage requests.
+            if (attachSourcesToStage(playlistStore.getAll()) > 0) refreshSidebar();
+        }
+        if (playTogether && !panes.isEmpty()) setAllPlaying(true);
     }
 
     public void onWorkspaceExited() {
@@ -816,6 +827,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         actions.addView(browseWeb, new LinearLayout.LayoutParams(WRAP, actionHeight));
         card.addView(actions, actionsLayout);
 
+        emptyPlayTogether = button(context, R.string.play_together, true);
+        emptyPlayTogether.setOnClickListener(v -> openPlaylistCanvas(true));
+        LinearLayout.LayoutParams togetherLayout = new LinearLayout.LayoutParams(MATCH, actionHeight);
+        togetherLayout.topMargin = dp(context, 12);
+        card.addView(emptyPlayTogether, togetherLayout);
+
         emptyPlaylistButton = button(context, R.string.playlist, false);
         emptyPlaylistButton.setOnClickListener(view -> openSidebar(null));
         LinearLayout.LayoutParams plLayout = new LinearLayout.LayoutParams(WRAP, dp(context, 38));
@@ -846,6 +863,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         add.setText(context.getString(R.string.add_count, panes.size(), CAPACITY));
         if (emptyPlaylistButton != null && playlistStore != null) {
             int plCount = playlistStore.size();
+            emptyPlayTogether.setVisibility(plCount > 0 ? View.VISIBLE : View.GONE);
+            emptyPlayTogether.setText(context.getString(R.string.play_together_count, Math.min(plCount, CAPACITY)));
             int discCount = discoveryStore == null ? 0 : discoveryStore.getActiveCount();
             boolean hasSeeds = discoveryConfigStore != null && discoveryConfigStore.size() > 0;
             emptyPlaylistButton.setVisibility((plCount > 0 || discCount > 0 || hasSeeds) ? View.VISIBLE : View.GONE);
@@ -1269,6 +1288,11 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             }
 
             @Override
+            public void onPlayTogether() {
+                openPlaylistCanvas(true);
+            }
+
+            @Override
             public void onBatch(boolean discovered) {
                 chooseBatch(discovered);
             }
@@ -1551,6 +1575,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (selectedPane != null && panes.contains(selectedPane)) {
             int paneNum = panes.indexOf(selectedPane) + 1;
             replacePane(selectedPane, source, false);
+            closeSidebar();
             toast(R.string.replaced_pane_toast, paneNum);
         } else {
             openSourceInNewPane(source);
@@ -1575,6 +1600,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         single.add(source);
         int addedOnStage = attachSourcesToStage(single);
         if (addedOnStage > 0) {
+            closeSidebar();
             refreshSidebar();
         } else {
             toast(R.string.duplicates_skipped);

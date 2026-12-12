@@ -47,6 +47,7 @@ final class PlaylistSidebarView extends LinearLayout {
         void onArchiveToCategory(VideoSource source);
         void onMoveItem(int fromIndex, int toIndex);
         void onClearPlaylist();
+        void onPlayTogether();
         void onBatch(boolean discovered);
         void onOpenWebBrowser();
         void onOpenLocalPicker();
@@ -97,6 +98,7 @@ final class PlaylistSidebarView extends LinearLayout {
     private final LinearLayout itemsContainer;
     private final TextView emptyView;
     private final Button clearButton;
+    private final Button playTogetherButton;
 
     private final List<VideoSource> renderedManualItems = new ArrayList<>();
     private final Drawable rowNormalBg;
@@ -258,12 +260,21 @@ final class PlaylistSidebarView extends LinearLayout {
         LinearLayout footer = row(context);
         footer.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
         footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        playTogetherButton = button(context, R.string.play_together, true);
+        playTogetherButton.setOnClickListener(v -> callbacks.onPlayTogether());
+        playTogetherButton.setTextSize(12);
+        playTogetherButton.setPadding(dp(context, 5), 0, dp(context, 5), 0);
+        LayoutParams togetherLp = new LayoutParams(0, dp(context, 34), 1f);
+        togetherLp.setMarginEnd(dp(context, 4));
+        footer.addView(playTogetherButton, togetherLp);
         Button batch = button(context, R.string.bulk_manage, false);
         batch.setOnClickListener(v -> callbacks.onBatch(activeTab == TAB_DISCOVERY));
         batch.setTextSize(12);
         batch.setPadding(dp(context, 5), 0, dp(context, 5), 0);
         footer.addView(batch, new LayoutParams(0, dp(context, 34), 1f));
         clearButton = button(context, R.string.playlist_clear, false);
+        clearButton.setTextSize(12);
+        clearButton.setPadding(dp(context, 5), 0, dp(context, 5), 0);
         clearButton.setOnClickListener(v -> {
             if (activeTab == TAB_MANUAL) {
                 callbacks.onClearPlaylist();
@@ -271,7 +282,9 @@ final class PlaylistSidebarView extends LinearLayout {
                 callbacks.onClearDiscoveredList();
             }
         });
-        footer.addView(clearButton, new LayoutParams(WRAP, dp(context, 34)));
+        LayoutParams clearLp = new LayoutParams(0, dp(context, 34), 1f);
+        clearLp.setMarginStart(dp(context, 4));
+        footer.addView(clearButton, clearLp);
         addView(footer, new LayoutParams(MATCH, WRAP));
     }
 
@@ -330,6 +343,7 @@ final class PlaylistSidebarView extends LinearLayout {
         styleSegmentTab(tabDiscoveryBtn, activeTab == TAB_DISCOVERY);
 
         boolean inManual = activeTab == TAB_MANUAL;
+        playTogetherButton.setVisibility(inManual && manualSize > 0 ? VISIBLE : GONE);
         headerTitle.setText(inManual
                 ? ctx.getString(R.string.playlist_title, manualSize)
                 : ctx.getString(R.string.discovery_tab_auto, discoverySize));

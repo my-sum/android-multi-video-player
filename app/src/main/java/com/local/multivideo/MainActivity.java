@@ -353,6 +353,7 @@ public final class MainActivity extends Activity
         playNavBtn.setOnClickListener(v -> {
             clearOmniboxFocus();
             switchAppMode(MODE_PLAYER);
+            playerWorkspace.openPlaylistCanvas(false);
         });
         playNavIcon = new ImageView(this);
         playNavIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -778,6 +779,7 @@ public final class MainActivity extends Activity
     @Override
     public void onOpenPlayerRequested() {
         switchAppMode(MODE_PLAYER);
+        playerWorkspace.openPlaylistCanvas(true);
     }
 
     @Override
