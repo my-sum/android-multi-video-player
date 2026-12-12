@@ -66,6 +66,7 @@ final class VideoPane {
         void onOpenSourcePage(String pageUrl);
         /** Fired once per source after the player actually starts advancing. */
         default void onActualPlayback(VideoPane pane) {}
+        default void onStepRequested(VideoPane pane, int delta) {}
         boolean isSidebarOpen();
     }
 
@@ -127,6 +128,8 @@ final class VideoPane {
     private final ImageButton playButton;
     private final ImageButton swapButton;
     private final ImageButton audioButton;
+    private final Drawable normalAudioBackground;
+    private final ImageButton toolsButton;
     private final ImageButton closeButton;
     private final LinearLayout messageBox;
     private final TextView message;
@@ -134,6 +137,7 @@ final class VideoPane {
     private final Runnable hideOverlay = () -> setOverlayVisible(false);
 
     private ExoPlayer player;
+    private PlaybackTools tools;
     private boolean playbackReported;
     private boolean ended;
     private long knownDuration;
@@ -145,6 +149,7 @@ final class VideoPane {
     private boolean refreshFailed;
     private boolean resumeAfterRefresh;
     private boolean audible = true;
+    private Boolean soloOverride;
     private int volumePercent = MAX_VOLUME;
     private float focusVolume;
     private boolean focusSuspended;
@@ -231,6 +236,13 @@ final class VideoPane {
         titleView.setGravity(Gravity.CENTER_VERTICAL);
         attachHeaderDrag(titleView);
         header.addView(titleView, new LinearLayout.LayoutParams(0, MATCH, 1));
+        toolsButton = iconButton(context, Symbol.MORE, ON_VIDEO);
+        toolsButton.setVisibility(View.GONE);
+        toolsButton.setOnClickListener(v -> {
+            stageCallbacks.onBringToFront(this);
+            tools.show(this);
+        });
+        header.addView(toolsButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
         closeButton = iconButton(context, Symbol.CLOSE, ON_VIDEO);
         closeButton.setContentDescription(context.getString(R.string.remove_video, source.title));
         closeButton.setOnClickListener(clicked -> remove.accept(this));
@@ -305,6 +317,13 @@ final class VideoPane {
         controls.addView(swapButton, new LinearLayout.LayoutParams(controlHeight, MATCH));
 
         audioButton = iconButton(context, Symbol.SOUND, ACCENT);
+        normalAudioBackground = audioButton.getBackground();
+        audioButton.setOnLongClickListener(v -> {
+            if (tools == null) return false;
+            tools.toggleSolo(this);
+            scheduleOverlayHide();
+            return true;
+        });
         audioButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
             showVolumePopup();
@@ -323,6 +342,13 @@ final class VideoPane {
 
         setDisplaySettings(showControls, showTitle, alwaysShowResize);
         updateControls();
+        updateAudioButton();
+    }
+
+    void setTools(PlaybackTools playbackTools) {
+        tools = playbackTools;
+        tools.attach(this);
+        toolsButton.setVisibility(View.VISIBLE);
         updateAudioButton();
     }
 
@@ -420,10 +446,22 @@ final class VideoPane {
     }
 
     boolean isAudible() {
-        return audible;
+        return soloOverride == null ? audible : soloOverride;
+    }
+
+    // Solo only masks the saved mix. Switching or removing the solo pane leaves it intact.
+    void setSoloOverride(Boolean enabled) {
+        boolean wasAudible = isAudible();
+        soloOverride = enabled;
+        if (wasAudible != isAudible()) {
+            refreshAudio();
+        } else {
+            updateAudioButton();
+        }
     }
 
     void setMutedByGlobal(boolean muted) {
+        if (tools != null) tools.clearSolo();
         setAudible(!muted);
     }
 
@@ -788,13 +826,24 @@ final class VideoPane {
 
         Runnable refreshMute = () -> {
             updateAudioIcon(mute);
-            mute.setContentDescription(context.getString(audible ? R.string.mute_video : R.string.unmute_video, source.title));
+            mute.setContentDescription(context.getString(isAudible() ? R.string.mute_video : R.string.unmute_video, source.title));
         };
         refreshMute.run();
-        volume.setProgress(audible ? volumePercent : 0);
+        volume.setProgress(isAudible() ? volumePercent : 0);
         percentage.setText(volumeText());
+        var solo = button(context, tools != null && tools.isSolo(this) ? R.string.pt_unsolo : R.string.pt_solo, false);
+        if (tools != null) {
+            panel.addView(solo, new LinearLayout.LayoutParams(MATCH, dp(context, 40)));
+            solo.setOnClickListener(v -> {
+                volumePopup.dismiss();
+                tools.toggleSolo(this);
+            });
+        }
         mute.setOnClickListener(clicked -> {
-            setAudible(!audible);
+            boolean enable = !isAudible();
+            if (tools != null) tools.clearSolo();
+            solo.setText(R.string.pt_solo);
+            setAudible(enable);
             refreshMute.run();
             volume.setProgress(audible ? volumePercent : 0);
             percentage.setText(volumeText());
@@ -805,11 +854,10 @@ final class VideoPane {
                 if (!fromUser) {
                     return;
                 }
-                boolean wasAudible = audible;
+                if (tools != null) tools.clearSolo();
+                solo.setText(R.string.pt_solo);
                 setVolumeLevel(level);
-                if (wasAudible != audible) {
-                    refreshMute.run();
-                }
+                refreshMute.run();
                 percentage.setText(volumeText());
             }
 
@@ -1045,14 +1093,14 @@ final class VideoPane {
     }
 
     boolean wantsAudio() {
-        return audible && isPlayRequested() && player.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO);
+        return isAudible() && isPlayRequested() && player.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO);
     }
 
     void setAudioFocus(float volume, boolean suspended) {
         boolean suspensionChanged = focusSuspended != suspended;
         focusVolume = volume;
         focusSuspended = suspended;
-        if (player != null && audible) {
+        if (player != null && isAudible()) {
             applyVolume();
             if (suspensionChanged) {
                 applyPlayRequest(isPlayRequested());
@@ -1063,13 +1111,17 @@ final class VideoPane {
     private void setAudible(boolean enabled) {
         if (audible != enabled) {
             audible = enabled;
-            if (player != null) {
-                applyAudio();
-                applyPlayRequest(isPlayRequested());
-                playbackChanged.run();
-            }
-            updateAudioButton();
+            refreshAudio();
         }
+    }
+
+    private void refreshAudio() {
+        if (player != null) {
+            applyAudio();
+            applyPlayRequest(isPlayRequested());
+            playbackChanged.run();
+        }
+        updateAudioButton();
     }
 
     private void setVolumeLevel(int level) {
@@ -1168,34 +1220,37 @@ final class VideoPane {
     }
 
     private void applyPlayRequest(boolean play) {
-        pausedForFocus = play && audible && focusSuspended;
+        pausedForFocus = play && isAudible() && focusSuspended;
         player.setPlayWhenReady(play && !pausedForFocus);
     }
 
     private void applyAudio() {
         applyVolume();
-        player.setHandleAudioBecomingNoisy(audible);
+        player.setHandleAudioBecomingNoisy(isAudible());
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, !audible).build());
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, !isAudible()).build());
     }
 
     private void applyVolume() {
-        player.setVolume(audible ? focusVolume * volumePercent / MAX_VOLUME : 0f);
+        player.setVolume(isAudible() ? focusVolume * volumePercent / MAX_VOLUME : 0f);
     }
 
     private void updateAudioButton() {
         updateAudioIcon(audioButton);
-        audioButton.setContentDescription(context.getString(R.string.volume_video, source.title));
+        toolsButton.setContentDescription(context.getString(R.string.pt_tools_for, source.title));
+        audioButton.setContentDescription(context.getString(R.string.pt_volume_action, source.title));
+        audioButton.setBackground(tools != null && tools.isSolo(this)
+                ? shape(context, ACCENT_SOFT, 18, 0) : normalAudioBackground);
         audioButton.setStateDescription(volumeText());
     }
 
     private String volumeText() {
-        return context.getString(R.string.volume_percent, audible ? volumePercent : 0);
+        return context.getString(R.string.volume_percent, isAudible() ? volumePercent : 0);
     }
 
     private void updateAudioIcon(ImageButton button) {
-        button.setImageDrawable(new ControlIcon(context, audible ? Symbol.SOUND : Symbol.MUTE,
-                audible ? ACCENT : SECONDARY));
+        button.setImageDrawable(new ControlIcon(context, isAudible() ? Symbol.SOUND : Symbol.MUTE,
+                isAudible() ? ACCENT : SECONDARY));
     }
 
     private void updateControls() {

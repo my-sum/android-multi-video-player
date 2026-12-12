@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pt_tools">播放工具</string>
+    <string name="pt_tools_for">%1$s 的播放工具</string>
+    <string name="pt_pane_name">窗 %1$d · %2$s</string>
+    <string name="pt_empty">请先添加视频</string>
+    <string name="pt_solo">只听这路</string>
+    <string name="pt_unsolo">退出独听，恢复各路声音</string>
+    <string name="pt_solo_selected">只听窗格 %1$d，再次长按声音按钮可恢复</string>
+    <string name="pt_solo_restored">各路声音已恢复</string>
+    <string name="pt_volume_action">调节 %1$s 的音量，长按切换独听</string>
+</resources>
