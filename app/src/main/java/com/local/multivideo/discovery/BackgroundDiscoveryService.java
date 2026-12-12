@@ -17,7 +17,6 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Dedicated Android 16 {@code shortService} foreground service driving background video discovery.
@@ -45,13 +44,15 @@ public final class BackgroundDiscoveryService extends Service {
     private static final int SUMMARY_NOTIFICATION_ID = 2002;
     private static final long AUTO_REFILL_ANTI_THRASH_MS = 5L * 60L * 1000L;
 
-    private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
+    // Lifecycle changes are serialized on the main thread. An older service may still be
+    // completing network I/O when a new one is started, so serialize work across instances.
+    private static volatile DiscoveryEngine active;
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private static final Set<StatusListener> STATUS_LISTENERS = new CopyOnWriteArraySet<>();
     private static volatile long lastAutoRefillAttemptAt;
     private static volatile DiscoveryEngine.RunSnapshot lastSnapshot = new DiscoveryEngine.RunSnapshot(
             false, false, "", 0, 0, 0, 0, 0, 0, "");
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private NotificationManager notificationManager;
     private DiscoveryEngine engine;
     private DiscoveryStore discoveryStore;
@@ -69,7 +70,7 @@ public final class BackgroundDiscoveryService extends Service {
     }
 
     public static boolean isRunning() {
-        return RUNNING.get();
+        return active != null;
     }
 
     public static DiscoveryEngine.RunSnapshot getLastSnapshot() {
@@ -90,9 +91,8 @@ public final class BackgroundDiscoveryService extends Service {
         if (context == null) {
             return false;
         }
-        if (RUNNING.get()) return false;
-        DiscoveryLimits.prefs(context).edit().putBoolean("paused", false).apply();
-        if (!DiscoveryLimits.allowed(context)) {
+        if (isRunning()) return false;
+        if (!DiscoveryLimits.resourcesAvailable(context)) {
             android.widget.Toast.makeText(context, R.string.limit_blocked, android.widget.Toast.LENGTH_LONG).show();
             return false;
         }
@@ -123,7 +123,7 @@ public final class BackgroundDiscoveryService extends Service {
      * auto-refill is enabled, at least one seed is enabled, and unwatched count is below lowWatermark.
      */
     public static boolean triggerAutoRefillIfNeeded(Context context) {
-        if (context == null || RUNNING.get() || !DiscoveryLimits.allowed(context)) {
+        if (context == null || isRunning() || !DiscoveryLimits.allowed(context)) {
             return false;
         }
         DiscoveryConfigStore configStore = DiscoveryConfigStore.get(context);
@@ -153,7 +153,7 @@ public final class BackgroundDiscoveryService extends Service {
     }
 
     public static void stopRunning(Context context) {
-        if (context == null || !RUNNING.get()) {
+        if (context == null || !isRunning()) {
             return;
         }
         Intent intent = new Intent(context, BackgroundDiscoveryService.class);
@@ -170,7 +170,6 @@ public final class BackgroundDiscoveryService extends Service {
         super.onCreate();
         notificationManager = getSystemService(NotificationManager.class);
         discoveryStore = DiscoveryStore.get(this);
-        engine = new DiscoveryEngine(this);
         ensureNotificationChannel();
         startForeground(
                 FOREGROUND_NOTIFICATION_ID,
@@ -185,33 +184,39 @@ public final class BackgroundDiscoveryService extends Service {
             cancelAndStop();
             return START_NOT_STICKY;
         }
-        if (!RUNNING.compareAndSet(false, true)) {
-            return START_NOT_STICKY;
-        }
-
+        if (isRunning()) return START_NOT_STICKY;
+        final DiscoveryEngine round = new DiscoveryEngine(this);
+        engine = active = round;
         final String seedId = intent == null ? null : intent.getStringExtra(EXTRA_SEED_ID);
         final boolean autoRefill = intent != null && intent.getBooleanExtra(EXTRA_AUTO_REFILL, false);
 
-        DiscoveryLimits.prefs(this).edit().putString("resume_seed", seedId == null ? "" : seedId).apply();
-        worker.execute(() -> {
+        var state = DiscoveryLimits.prefs(this);
+        if (autoRefill && state.getBoolean("paused", false)) {
+            cancelAndStop();
+            return START_NOT_STICKY;
+        }
+        state.edit().putBoolean("paused", false).putString("resume_seed", seedId == null ? "" : seedId).apply();
+        WORKER.execute(() -> {
+            if (active != round) return;
             DiscoveryEngine.RunOutcome outcome = new DiscoveryEngine.RunOutcome(0, 0, 0, true, null);
             try {
-                outcome = engine.runRound(seedId, autoRefill, snapshot -> {
+                outcome = round.runRound(seedId, autoRefill, snapshot -> getMainExecutor().execute(() -> {
+                    if (active != round) return;
                     publishStatus(snapshot);
-                    if (snapshot.running) {
-                        updateProgressNotification(snapshot);
-                    }
-                });
+                    if (snapshot.running) updateProgressNotification(snapshot);
+                }));
             } finally {
                 DiscoveryTasks.log(this, "发现", (outcome.cancelled ? "暂停或中断" : "完成")
                         + " · 访问 " + outcome.pagesVisited + " 页，新增 " + outcome.videosFound + " 个视频",
                         null,seedId,null,false);
-                RUNNING.set(false);
-                if (!outcome.cancelled && outcome.videosFound > 0) {
-                    postSummaryNotification(outcome);
-                }
-                stopForeground(STOP_FOREGROUND_REMOVE);
-                stopSelf();
+                DiscoveryEngine.RunOutcome result = outcome;
+                getMainExecutor().execute(() -> {
+                    if (active != round) return;
+                    if (!result.cancelled && result.videosFound > 0) postSummaryNotification(result);
+                    releaseRound();
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf();
+                });
             }
         });
         return START_NOT_STICKY;
@@ -229,20 +234,19 @@ public final class BackgroundDiscoveryService extends Service {
 
     @Override
     public void onDestroy() {
-        RUNNING.set(false);
-        if (engine != null) {
-            engine.destroy();
-            engine = null;
-        }
-        worker.shutdownNow();
+        releaseRound();
         super.onDestroy();
     }
 
+    private void releaseRound() {
+        if (engine == null) return;
+        if (active == engine) active = null;
+        engine.destroy();
+        engine = null;
+    }
+
     private void cancelAndStop() {
-        if (engine != null) {
-            engine.cancel();
-        }
-        RUNNING.set(false);
+        releaseRound();
         publishStatus(new DiscoveryEngine.RunSnapshot(
                 false, lastSnapshot.autoRefillMode, lastSnapshot.currentSeedName,
                 lastSnapshot.pagesVisited, lastSnapshot.maxPages,

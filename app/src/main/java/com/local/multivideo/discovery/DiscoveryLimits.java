@@ -16,6 +16,10 @@ final class DiscoveryLimits {
     static SharedPreferences prefs(Context c) { return c.getSharedPreferences("discovery_limits", 0); }
 
     static boolean allowed(Context c) {
+        return !prefs(c).getBoolean("paused", false) && resourcesAvailable(c);
+    }
+
+    static boolean resourcesAvailable(Context c) {
         SharedPreferences p = prefs(c);
         if (p.getBoolean("wifi", false)) {
             ConnectivityManager cm = c.getSystemService(ConnectivityManager.class);
@@ -27,7 +31,7 @@ final class DiscoveryLimits {
             int level = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
             if (level >= 0 && level < 20) return false;
         }
-        return !p.getBoolean("paused", false);
+        return true;
     }
 
     static void show(Context c) {
