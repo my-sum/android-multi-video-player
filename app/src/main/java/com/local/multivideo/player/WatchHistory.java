@@ -79,7 +79,7 @@ final class WatchHistory {
             String info = item.optBoolean("done") ? "已看完" : DateUtils.formatElapsedTime(pos / 1000);
             if (duration > 0) info += " / " + DateUtils.formatElapsedTime(duration / 1000)
                     + " · " + Math.min(100, Math.round(100.0 * pos / duration)) + "%";
-            titles.add(0, source.title + "\n" + info);
+            titles.add(0, source.selectionLabel() + "\n" + info);
             sources.add(0, source);
         }
         AlertDialog.Builder dialog = new AlertDialog.Builder(context).setTitle(R.string.watch_history)

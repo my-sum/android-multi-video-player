@@ -316,7 +316,7 @@ final class PlaybackTools {
     }
 
     private String name(VideoPane pane) {
-        return context.getString(R.string.pt_pane_name, panes.indexOf(pane) + 1, pane.getTitle());
+        return context.getString(R.string.pt_pane_name, panes.indexOf(pane) + 1, pane.getSource().selectionLabel());
     }
 
     void show(VideoPane pane) {

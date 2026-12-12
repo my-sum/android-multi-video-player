@@ -61,7 +61,7 @@ public final class DiscoverySuggestions {
             Toast.makeText(c, R.string.no_related, Toast.LENGTH_LONG).show();
             return;
         }
-        String[] names = results.stream().limit(20).map(s -> s.source.title + "\n" + s.reason)
+        String[] names = results.stream().limit(20).map(s -> s.source.selectionLabel() + "\n" + s.reason)
                 .toArray(String[]::new);
         new AlertDialog.Builder(c).setTitle(R.string.related_videos).setItems(names,(dialog,i) -> {
             VideoSource source = results.get(i).source;

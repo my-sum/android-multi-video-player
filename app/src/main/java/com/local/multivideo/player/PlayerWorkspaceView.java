@@ -1485,10 +1485,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         List<VideoPane> targets = new ArrayList<>(panes);
         String[] labels = new String[targets.size()];
         for (int i = 0; i < targets.size(); i++) {
-            labels[i] = context.getString(R.string.replace_target_named, i + 1, targets.get(i).getTitle());
+            labels[i] = context.getString(R.string.replace_target_named, i + 1, targets.get(i).getSource().selectionLabel());
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context)
-                .setTitle(context.getString(R.string.full_choose_target, source.title))
+                .setTitle(context.getString(R.string.full_choose_target, source.selectionLabel()))
                 .setItems(labels, (dialog, i) -> {
                     VideoPane target = targets.get(i);
                     if (!panes.contains(target)) return;
@@ -1593,7 +1593,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (auto) for (DiscoveredVideo item : found) all.add(item.source);
         else all.addAll(playlistStore.getAll());
         if (all.isEmpty()) { toast(R.string.playlist_empty); return; }
-        String[] labels = all.stream().map(s -> s.title + " · " + s.uri.getLastPathSegment()).toArray(String[]::new);
+        String[] labels = all.stream().map(VideoSource::selectionLabel).toArray(String[]::new);
         boolean[] checked = new boolean[labels.length];
         Runnable next = () -> {
             List<VideoSource> sources = new ArrayList<>();

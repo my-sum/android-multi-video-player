@@ -879,7 +879,7 @@ public final class CategoryArchiveView extends FrameLayout {
     private void chooseRows() {
         List<ArchivedVideo> rows = new ArrayList<>(visibleVideos);
         String[] names = rows.stream().map(item -> categoryNames.getOrDefault(item.categoryId, "")
-                + " · " + item.source.title).toArray(String[]::new);
+                + " · " + item.source.selectionLabel()).toArray(String[]::new);
         boolean[] checked = new boolean[rows.size()];
         new AlertDialog.Builder(context).setTitle(R.string.bulk_manage)
                 .setMultiChoiceItems(names, checked, (d, i, value) -> checked[i] = value)
@@ -928,7 +928,7 @@ public final class CategoryArchiveView extends FrameLayout {
     private void confirmDeleteVideo(ArchivedVideo item) {
         VideoCategory category = archiveStore.findCategoryById(item.categoryId);
         String catName = category == null ? "" : category.name;
-        String videoTitle = item.source == null ? "" : item.source.title;
+        String videoTitle = item.source == null ? "" : item.source.selectionLabel();
         new AlertDialog.Builder(context)
                 .setTitle(R.string.archive_delete_video)
                 .setMessage(context.getString(R.string.archive_delete_video_confirm, catName, videoTitle))

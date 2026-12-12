@@ -145,6 +145,15 @@ public final class VideoSource {
         return "网络";
     }
 
+    /** Keep a filename visible when several clips have the same page title. */
+    public String selectionLabel() {
+        String file = uri.getLastPathSegment();
+        if (file == null || file.isBlank() || title.equalsIgnoreCase(file)) return title;
+        file = file.replace('\n', ' ').replace('\r', ' ').trim();
+        if (file.length() > 40) file = file.substring(0, 18) + "…" + file.substring(file.length() - 18);
+        return title + " · " + file;
+    }
+
     public String hostSummary() {
         if (!isNetwork()) {
             return "";
