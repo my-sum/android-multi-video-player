@@ -18,6 +18,16 @@ final class PlaybackTools {
     private final List<VideoPane> panes;
     private VideoPane solo;
 
+    boolean swipeEnabled() {
+        return context.getSharedPreferences("display", 0).getBoolean("swipe_video", false);
+    }
+
+    private void toggleSwipe() {
+        boolean enable = !swipeEnabled();
+        context.getSharedPreferences("display", 0).edit().putBoolean("swipe_video", enable).apply();
+        Toast.makeText(context, enable ? R.string.swipe_help : R.string.swipe_off, Toast.LENGTH_LONG).show();
+    }
+
     PlaybackTools(Context context, List<VideoPane> panes) {
         this.context = context;
         this.panes = panes;
@@ -103,7 +113,11 @@ final class PlaybackTools {
         String action = context.getString(isSolo(pane) ? R.string.pt_unsolo : R.string.pt_solo);
         new AlertDialog.Builder(context)
                 .setTitle(name(pane))
-                .setItems(new String[]{action}, (d, i) -> toggleSolo(pane))
+                .setItems(new String[]{action, context.getString(swipeEnabled()
+                        ? R.string.disable_swipe : R.string.enable_swipe)}, (d, i) -> {
+                    if (i == 0) toggleSolo(pane);
+                    else toggleSwipe();
+                })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
     }

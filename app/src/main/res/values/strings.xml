@@ -278,4 +278,9 @@
     <string name="queue_split_count">待播 %1$d · 发现 %2$d</string>
     <string name="replace_target_named">替换窗格 %1$d · %2$s</string>
     <string name="full_choose_target">画布已满 · %1$s</string>
+    <string name="swipe_help">上滑下一条，下滑上一条。拖动标题栏仍可移动窗格。</string>
+    <string name="swipe_off">已恢复自由拖动画面</string>
+    <string name="enable_swipe">开启上下滑动换片</string>
+    <string name="disable_swipe">关闭上下滑动换片</string>
+    <string name="no_more_sources">没有其他未上屏的视频</string>
 </resources>

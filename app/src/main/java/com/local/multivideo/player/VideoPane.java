@@ -501,6 +501,7 @@ final class VideoPane {
 
     @SuppressLint("ClickableViewAccessibility")
     private void attachCanvasGestures(View target) {
+        final boolean[] swiping = new boolean[1];
         final float[] downRaw = new float[2];
         final float[] lastRaw = new float[2];
         final boolean[] dragging = new boolean[1];
@@ -577,6 +578,7 @@ final class VideoPane {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN -> {
                     stageCallbacks.onBringToFront(this);
+                    swiping[0] = false;
                     downRaw[0] = lastRaw[0] = event.getRawX();
                     downRaw[1] = lastRaw[1] = event.getRawY();
                     dragging[0] = false;
@@ -584,6 +586,7 @@ final class VideoPane {
                     return true;
                 }
                 case MotionEvent.ACTION_POINTER_DOWN -> {
+                    swiping[0] = false;
                     if (dragging[0]) {
                         dragging[0] = false;
                         stageCallbacks.onDragEnd(this);
@@ -594,6 +597,12 @@ final class VideoPane {
                     if (!scaling[0] && !scaleDetector.isInProgress() && event.getPointerCount() == 1) {
                         float rawX = event.getRawX();
                         float rawY = event.getRawY();
+                        if (swiping[0]) return true;
+                        if (!dragging[0] && tools != null && tools.swipeEnabled()
+                                && Math.abs(rawY - downRaw[1]) > Math.max(touchSlop, Math.abs(rawX - downRaw[0]) * 1.4f)) {
+                            swiping[0] = true;
+                            return true;
+                        }
                         if (!dragging[0]) {
                             if (Math.hypot(rawX - downRaw[0], rawY - downRaw[1]) > touchSlop) {
                                 dragging[0] = true;
@@ -612,6 +621,12 @@ final class VideoPane {
                     return true;
                 }
                 case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    float delta = event.getRawY() - downRaw[1];
+                    if (swiping[0] && event.getActionMasked() == MotionEvent.ACTION_UP
+                            && Math.abs(delta) >= dp(context, 42)) {
+                        stageCallbacks.onStepRequested(this, delta < 0 ? 1 : -1);
+                    }
+                    swiping[0] = false;
                     if (dragging[0]) {
                         dragging[0] = false;
                         stageCallbacks.onDragEnd(this);

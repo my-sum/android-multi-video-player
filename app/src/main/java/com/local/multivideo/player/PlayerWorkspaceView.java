@@ -1389,6 +1389,28 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
     }
 
+    @Override
+    public void onStepRequested(VideoPane pane, int delta) {
+        if (!panes.contains(pane)) return;
+        List<VideoSource> queue = new ArrayList<>(playlistStore.getAll());
+        for (DiscoveredVideo item : discoveryStore.getActiveItems()) {
+            if (item.source != null && !playlistStore.containsUri(item.source.uri)) queue.add(item.source);
+        }
+        int current = -1;
+        for (int i = 0; i < queue.size(); i++) {
+            if (queue.get(i).uri.equals(pane.getUri())) { current = i; break; }
+        }
+        if (current < 0 && delta < 0) current = 0;
+        for (int i = 1; i <= queue.size(); i++) {
+            VideoSource next = queue.get(Math.floorMod(current + i * delta, queue.size()));
+            if (findPane(next) == null) {
+                replacePane(pane, next, pane.isPlayRequested() || pane.hasEnded());
+                return;
+            }
+        }
+        toast(R.string.no_more_sources);
+    }
+
     private VideoPane findPane(VideoSource source) {
         for (VideoPane pane : panes) {
             if (pane.getUri().equals(source.uri)) return pane;
