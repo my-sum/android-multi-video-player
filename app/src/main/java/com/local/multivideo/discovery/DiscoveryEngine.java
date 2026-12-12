@@ -132,7 +132,6 @@ public final class DiscoveryEngine {
      * Executes one budgeted discovery round synchronously. Must be called on a background thread.
      */
     public RunOutcome runRound(String onlySeedId, boolean autoRefillMode, ProgressListener listener) {
-        cancelled.set(false);
         DiscoveryConfigStore.DiscoverySettings settings = configStore.getSettings();
         List<DiscoverySeed> seeds = resolveTargetSeeds(onlySeedId);
         if (seeds.isEmpty()) {
@@ -191,10 +190,8 @@ public final class DiscoveryEngine {
                     && entry.linkKind == ExtractedLink.LinkKind.VIDEO_CANDIDATE;
 
             if (treatAsVideoCandidate) {
-                if (sniffsAttempted >= settings.maxSniffsPerRun) {
-                    continue;
-                }
                 if (discoveryStore.isPageSeen(entry.url)) {
+                    discoveryStore.finishFrontier(entry.urlKey, true);
                     continue;
                 }
                 ExtractedLink synthetic = new ExtractedLink(
@@ -202,6 +199,7 @@ public final class DiscoveryEngine {
                         true, false, ExtractedLink.LinkKind.VIDEO_CANDIDATE);
                 InterestMatcher.ScoreResult scoreResult = InterestMatcher.scoreLink(seed, synthetic, learnedWeights);
                 if (scoreResult.blocked || !scoreResult.shouldSniffVideo) {
+                    discoveryStore.finishFrontier(entry.urlKey, true);
                     continue;
                 }
 
@@ -215,7 +213,8 @@ public final class DiscoveryEngine {
                         pagesVisited, settings.maxPagesPerRun, sniffsAttempted, settings.maxSniffsPerRun,
                         videosFound, targetVideos, "正在识别视频页…");
 
-                VideoSource best = sniffBestVideoOnMainThread(entry.url, entry.anchorText);
+                SniffResult result = sniffBestVideoOnMainThread(entry.url, entry.anchorText);
+                VideoSource best = result.source;
                 if (cancelled.get()) {
                     break;
                 }
@@ -234,16 +233,13 @@ public final class DiscoveryEngine {
                                 pagesVisited, settings.maxPagesPerRun, sniffsAttempted, settings.maxSniffsPerRun,
                                 videosFound, targetVideos, progressMsg);
                     }
-                } else {
-                    discoveryStore.markPageSeen(entry.url, seed.id, "NO_VIDEO");
                 }
+                // Empty pages (including timeouts) get another chance in a later round.
+                discoveryStore.finishFrontier(entry.urlKey, best != null);
                 continue;
             }
 
             // Category / hub / root page: extract child links and enqueue prioritized candidates.
-            if (pagesVisited >= settings.maxPagesPerRun) {
-                continue;
-            }
             if (madeNetworkRequest && !sleepRespectingCancel(settings.requestDelayMs)) {
                 break;
             }
@@ -260,7 +256,9 @@ public final class DiscoveryEngine {
                 headers.put("Referer", seed.startUrl);
                 extracted = extractorRegistry.extract(entry.url, headers);
             } catch (IOException error) {
-                discoveryStore.markFrontierFailed(entry.urlKey);
+                if (!cancelled.get()) {
+                    discoveryStore.finishFrontier(entry.urlKey, false);
+                }
                 continue;
             }
             if (cancelled.get()) {
@@ -289,6 +287,9 @@ public final class DiscoveryEngine {
                     discoveryStore.enqueueFrontierCandidate(
                             seed.id, child, nextDepth, scoreResult.score, settings.categoryRevisitCooldownMs);
                 }
+            }
+            if (!cancelled.get()) {
+                discoveryStore.finishFrontier(entry.urlKey, true);
             }
         }
 
@@ -320,10 +321,12 @@ public final class DiscoveryEngine {
         return settings.videosPerRun;
     }
 
-    private VideoSource sniffBestVideoOnMainThread(String pageUrl, String titleHint) {
+    private record SniffResult(VideoSource source, boolean timedOut) {}
+
+    private SniffResult sniffBestVideoOnMainThread(String pageUrl, String titleHint) {
         CountDownLatch latch = new CountDownLatch(1);
         activeSniffLatch = latch;
-        AtomicReference<VideoSource> bestRef = new AtomicReference<>();
+        AtomicReference<SniffResult> bestRef = new AtomicReference<>(new SniffResult(null, true));
 
         mainHandler.post(() -> {
             if (cancelled.get()) {
@@ -341,9 +344,7 @@ public final class DiscoveryEngine {
 
                 @Override
                 public void onCompleted(List<VideoSource> hits, boolean timedOut) {
-                    if (hits != null && !hits.isEmpty()) {
-                        bestRef.set(hits.get(0));
-                    }
+                    bestRef.set(new SniffResult(hits == null || hits.isEmpty() ? null : hits.get(0), timedOut));
                     latch.countDown();
                 }
             });

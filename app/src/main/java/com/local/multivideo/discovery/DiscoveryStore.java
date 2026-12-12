@@ -56,7 +56,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "discovery.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
 
     private static final String TABLE_ITEMS = "discovered_items";
     private static final String TABLE_SEEN = "seen_registry";
@@ -144,6 +144,14 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         onCreate(db);
+        if (oldVersion < 2) {
+            // Version 1 mixed timeouts with genuinely empty pages and marked work visited before I/O.
+            db.delete(TABLE_SEEN, "reason = ?", new String[]{"NO_VIDEO"});
+            db.execSQL("UPDATE " + TABLE_FRONTIER + " SET state = 'FAILED', last_visited_at = 0 "
+                    + "WHERE link_kind = 'VIDEO_CANDIDATE' AND state = 'VISITED' "
+                    + "AND NOT EXISTS (SELECT 1 FROM " + TABLE_SEEN
+                    + " WHERE dedupe_key = 'page:' || substr(crawl_frontier.url_key, length(crawl_frontier.seed_id) + 2))");
+        }
     }
 
     // ---- Auto-discovered playlist operations ----
@@ -463,6 +471,11 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         long now = System.currentTimeMillis();
         String urlKey = frontierKeyOf(seed.id, seed.startUrl);
         SQLiteDatabase db = getWritableDatabase();
+        // Retry only at the boundary of a new round. Never spin on one unreachable URL.
+        ContentValues retry = new ContentValues();
+        retry.put("state", STATE_PENDING);
+        db.update(TABLE_FRONTIER, retry, "seed_id = ? AND state = ? AND last_visited_at <= ?",
+                new String[]{seed.id, STATE_FAILED, String.valueOf(now - 60_000L)});
         try (Cursor c = db.query(
                 TABLE_FRONTIER,
                 new String[]{"state", "last_visited_at"},
@@ -598,27 +611,21 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                         c.getDouble(7));
             }
         }
-        if (next != null) {
-            long now = System.currentTimeMillis();
-            ContentValues values = new ContentValues();
-            values.put("state", STATE_VISITED);
-            values.put("last_visited_at", now);
-            values.put("updated_at", now);
-            db.update(TABLE_FRONTIER, values, "url_key = ?", new String[]{next.urlKey});
-        }
+        // The serial worker commits its result after I/O. Cancellation and process death leave it pending.
         return next;
     }
 
-    public synchronized void markFrontierFailed(String urlKey) {
+    public synchronized void finishFrontier(String urlKey, boolean success) {
         if (urlKey == null || urlKey.isBlank()) {
             return;
         }
         long now = System.currentTimeMillis();
         ContentValues values = new ContentValues();
-        values.put("state", STATE_FAILED);
+        values.put("state", success ? STATE_VISITED : STATE_FAILED);
         values.put("last_visited_at", now);
         values.put("updated_at", now);
-        getWritableDatabase().update(TABLE_FRONTIER, values, "url_key = ?", new String[]{urlKey});
+        getWritableDatabase().update(TABLE_FRONTIER, values, "url_key = ? AND state = ?",
+                new String[]{urlKey, STATE_PENDING});
     }
 
     public synchronized void clearFrontierForSeed(String seedId) {
