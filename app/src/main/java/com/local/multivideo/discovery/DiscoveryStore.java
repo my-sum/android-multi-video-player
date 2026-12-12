@@ -361,31 +361,48 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         return updated;
     }
 
-    public boolean updateRefreshedSourceByPageUrl(String pageUrl, VideoSource refreshedSource) {
-        if (pageUrl == null || pageUrl.isBlank() || refreshedSource == null || refreshedSource.uri == null) {
+    /** Match the source that actually failed. A web page can contain several unrelated clips. */
+    public boolean updateRefreshedSource(VideoSource original, VideoSource refreshed) {
+        if (original == null || original.uri == null || refreshed == null || refreshed.uri == null
+                || !original.id.equals(refreshed.id)) {
             return false;
         }
+        return updateMatchingSource(original.pageUrl, original, refreshed);
+    }
+
+    /** Older callers can only update a record with the exact same source ID. */
+    public boolean updateRefreshedSourceByPageUrl(String pageUrl, VideoSource refreshed) {
+        return updateMatchingSource(pageUrl, null, refreshed);
+    }
+
+    private boolean updateMatchingSource(String pageUrl, VideoSource original, VideoSource refreshed) {
         String pageKey = pageKeyOf(pageUrl);
-        if (pageKey.isEmpty()) {
+        if (pageKey.isEmpty() || refreshed == null || refreshed.uri == null
+                || !pageKey.equals(pageKeyOf(refreshed.pageUrl))) {
             return false;
         }
-        boolean updated = false;
+        String rowId = null;
+        VideoSource matched = null;
         synchronized (this) {
-            try {
-                ContentValues values = new ContentValues();
-                values.put("source_json", refreshedSource.toJson().toString());
-                values.put("media_key", mediaKeyOf(refreshedSource.uri.toString()));
-                values.put("updated_at", System.currentTimeMillis());
-                updated = getWritableDatabase().update(
-                        TABLE_ITEMS, values, "page_url_key = ?", new String[]{pageKey}) > 0;
+            try (Cursor c = getReadableDatabase().query(TABLE_ITEMS, new String[]{"id", "source_json"},
+                    "page_url_key = ?", new String[]{pageKey}, null, null, null)) {
+                while (c.moveToNext()) {
+                    VideoSource stored = VideoSource.fromJson(new JSONObject(c.getString(1)));
+                    if (stored == null || (original != null ? !stored.uri.equals(original.uri)
+                            : !stored.id.equals(refreshed.id))) {
+                        continue;
+                    }
+                    if (matched != null) {
+                        return false;
+                    }
+                    rowId = c.getString(0);
+                    matched = stored;
+                }
             } catch (JSONException ignored) {
                 return false;
             }
         }
-        if (updated) {
-            notifyListeners();
-        }
-        return updated;
+        return matched != null && updateRefreshedSource(rowId, matched.withRefreshedStream(refreshed));
     }
 
     public void clearActiveItems() {
