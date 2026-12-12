@@ -44,12 +44,69 @@ final class PlaybackTools {
     private final Map<VideoPane, Long> group = new LinkedHashMap<>();
     private VideoPane master;
     private long lastCorrection;
+    private record Loop(long start, long end) {}
+    private final Map<VideoPane, Loop> loops = new LinkedHashMap<>();
+
+    private void editLoop(VideoPane pane) {
+        if (!pane.canLink()) {
+            Toast.makeText(context, R.string.loop_unavailable, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        LinearLayout body = column(context);
+        int pad = dp(context, 18);
+        body.setPadding(pad, pad, pad, pad);
+        Loop saved = loops.get(pane);
+        long position = pane.positionMs();
+        long a = saved == null ? position : saved.start;
+        long b = saved == null ? Math.min(a + 10000, pane.durationMs()) : saved.end;
+        EditText start = loopInput(body, R.string.loop_from, a);
+        EditText end = loopInput(body, R.string.loop_to, b);
+        AlertDialog dialog = new AlertDialog.Builder(context).setTitle(R.string.loop_ab).setView(body)
+                .setNegativeButton(R.string.cancel, null)
+                .setNeutralButton(R.string.loop_off, (d, w) -> targets(pane).forEach(loops::remove))
+                .setPositiveButton(R.string.confirm, null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            long from = Math.round(android.text.TextUtils.isEmpty(start.getText()) ? 0 : seconds(start) * 1000);
+            long to = Math.round(seconds(end) * 1000);
+            Map<VideoPane, Loop> requested = new LinkedHashMap<>();
+            for (VideoPane p : targets(pane)) {
+                long offset = group.getOrDefault(p, 0L) - group.getOrDefault(pane, 0L);
+                if (from < 0 || to < from + 500 || from + offset < 0 || to + offset > p.durationMs()) {
+                    end.setError(context.getString(R.string.loop_invalid));
+                    return;
+                }
+                requested.put(p, new Loop(from + offset, to + offset));
+            }
+            loops.putAll(requested);
+            seek(pane, from);
+            play(pane, true);
+            dialog.dismiss();
+        });
+    }
+
+    private double seconds(EditText input) {
+        try { return Double.parseDouble(input.getText().toString().replace(',', '.')); }
+        catch (NumberFormatException e) { return -1; }
+    }
+
+    private EditText loopInput(LinearLayout body, int title, long value) {
+        var label = text(context, 14, FOREGROUND);
+        label.setText(title);
+        body.addView(label);
+        EditText edit = new EditText(context);
+        edit.setSingleLine();
+        edit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        edit.setText(String.valueOf(value / 1000d));
+        body.addView(edit);
+        return edit;
+    }
 
     private List<VideoPane> targets(VideoPane pane) {
         return group.containsKey(pane) ? List.copyOf(group.keySet()) : List.of(pane);
     }
 
     void onReplacing(VideoPane pane) {
+        loops.remove(pane);
         unlink(pane);
         pane.setSpeed(1f);
     }
@@ -77,6 +134,15 @@ final class PlaybackTools {
     }
 
     void tick() {
+        for (Map.Entry<VideoPane, Loop> entry : loops.entrySet()) {
+            VideoPane p = entry.getKey();
+            if (group.containsKey(p) && p != master) continue;
+            Loop segment = entry.getValue();
+            if ((p.advancing() || p.hasEnded()) && p.positionMs() >= segment.end) {
+                seek(p, segment.start);
+                for (VideoPane linked : targets(p)) linked.setPlaying(true);
+            }
+        }
         long now = android.os.SystemClock.elapsedRealtime();
         if (master == null || !master.advancing() || now - lastCorrection < 1200) return;
         lastCorrection = now;
@@ -146,6 +212,7 @@ final class PlaybackTools {
                         return;
                     }
                     group.clear();
+                    selected.keySet().forEach(loops::remove);
                     group.putAll(selected);
                     master = leader;
                     for (VideoPane p : selected.keySet()) p.setSpeed(leader.speed());
@@ -178,6 +245,7 @@ final class PlaybackTools {
     }
 
     void onPanesChanged() {
+        loops.keySet().retainAll(panes);
         for (VideoPane member : List.copyOf(group.keySet())) {
             if (!panes.contains(member)) unlink(member);
         }
@@ -257,11 +325,13 @@ final class PlaybackTools {
                 .setItems(new String[]{action, context.getString(swipeEnabled()
                         ? R.string.disable_swipe : R.string.enable_swipe),
                         context.getString(R.string.play_speed) + " · " + pane.speed() + "×",
-                        context.getString(group.containsKey(pane) ? R.string.sync_edit : R.string.sync_link)}, (d, i) -> {
+                        context.getString(group.containsKey(pane) ? R.string.sync_edit : R.string.sync_link),
+                        context.getString(loops.containsKey(pane) ? R.string.loop_active : R.string.loop_ab)}, (d, i) -> {
                     if (i == 0) toggleSolo(pane);
                     else if (i == 1) toggleSwipe();
                     else if (i == 2) chooseSpeed(pane);
                     else if (i == 3) configureGroup(pane);
+                    else editLoop(pane);
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();

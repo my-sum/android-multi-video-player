@@ -293,4 +293,11 @@
     <string name="sync_ready">已联动选中的窗格</string>
     <string name="sync_off">取消联动</string>
     <string name="offset_invalid">时间偏移超出可播放范围</string>
+    <string name="loop_ab">A–B 片段循环</string>
+    <string name="loop_active">A–B 循环中 · 编辑或关闭</string>
+    <string name="loop_unavailable">请先加载可拖动进度的点播视频</string>
+    <string name="loop_from">起点 A（秒）</string>
+    <string name="loop_to">终点 B（秒）</string>
+    <string name="loop_off">关闭循环</string>
+    <string name="loop_invalid">区间须至少 0.5 秒，且在各联动视频的时长内</string>
 </resources>
