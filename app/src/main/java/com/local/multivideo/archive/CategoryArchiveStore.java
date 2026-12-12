@@ -36,7 +36,7 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "category_archive.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
 
     private static final String TABLE_CATEGORIES = "categories";
     private static final String TABLE_VIDEOS = "archived_videos";
@@ -95,11 +95,41 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
                 + " (category_id, archived_at DESC)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_page_key ON " + TABLE_VIDEOS
                 + " (page_url_key)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_media_key ON " + TABLE_VIDEOS
+                + " (dedupe_key)");
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         onCreate(db);
+        if (oldVersion < 2) {
+            // SQLiteOpenHelper wraps this migration in a transaction. A v1 category
+            // had at most one entry per page. Only those keys need rebuilding.
+            String lastId = "";
+            while (true) {
+                Map<String, String> batch = new LinkedHashMap<>();
+                try (Cursor c = db.query(TABLE_VIDEOS, new String[]{"id", "source_json"},
+                        "id > ? AND dedupe_key LIKE 'page:%'", new String[]{lastId},
+                        null, null, "id ASC", "128")) {
+                    if (!c.moveToFirst()) break;
+                    do {
+                        lastId = c.getString(0);
+                        try {
+                            VideoSource source = VideoSource.fromJson(new JSONObject(c.getString(1)));
+                            if (source != null) batch.put(lastId, dedupeKeyOf(source));
+                        } catch (JSONException ignored) {
+                            // Preserve a malformed legacy row for manual recovery.
+                        }
+                    } while (c.moveToNext());
+                }
+                for (Map.Entry<String, String> entry : batch.entrySet()) {
+                    ContentValues values = new ContentValues();
+                    values.put("dedupe_key", entry.getValue());
+                    db.updateWithOnConflict(TABLE_VIDEOS, values, "id = ?",
+                            new String[]{entry.getKey()}, SQLiteDatabase.CONFLICT_IGNORE);
+                }
+            }
+        }
     }
 
     // ---- Category CRUD ----
@@ -459,15 +489,11 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
         return deleted;
     }
 
-    /**
-     * Keeps archived streams fresh across all categories whenever the player auto-refreshes an expired URL.
-     */
-    public boolean updateRefreshedSourceByPageUrl(String pageUrl, VideoSource refreshedSource) {
-        if (pageUrl == null || pageUrl.isBlank() || refreshedSource == null || refreshedSource.uri == null) {
-            return false;
-        }
-        String pageUrlKey = pageKeyOf(pageUrl);
-        if (pageUrlKey.isEmpty()) {
+    /** A page can contain several independent streams. Never update by page alone. */
+    public boolean updateRefreshedSource(VideoSource oldSource, VideoSource refreshedSource) {
+        String oldKey = dedupeKeyOf(oldSource);
+        String newKey = dedupeKeyOf(refreshedSource);
+        if (oldKey.isEmpty() || newKey.isEmpty() || !oldSource.id.equals(refreshedSource.id)) {
             return false;
         }
         boolean updated;
@@ -475,8 +501,10 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
             try {
                 ContentValues values = new ContentValues();
                 values.put("source_json", refreshedSource.toJson().toString());
-                updated = getWritableDatabase().update(
-                        TABLE_VIDEOS, values, "page_url_key = ?", new String[]{pageUrlKey}) > 0;
+                values.put("dedupe_key", newKey);
+                values.put("page_url_key", pageKeyOf(refreshedSource.pageUrl));
+                updated = getWritableDatabase().updateWithOnConflict(TABLE_VIDEOS, values,
+                        "dedupe_key = ?", new String[]{oldKey}, SQLiteDatabase.CONFLICT_IGNORE) > 0;
             } catch (JSONException ignored) {
                 return false;
             }
@@ -575,18 +603,16 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
         return normalized.isEmpty() ? "" : "page:" + normalized;
     }
 
-    private static String dedupeKeyOf(VideoSource source) {
+    static String dedupeKeyOf(VideoSource source) {
         if (source == null || source.uri == null) {
             return "";
-        }
-        String pageKey = pageKeyOf(source.pageUrl);
-        if (!pageKey.isEmpty()) {
-            return pageKey;
         }
         if (source.isNetwork()) {
             String mediaFp = UrlNormalizer.normalizeMediaFingerprint(source.uri.toString());
             if (!mediaFp.isEmpty()) {
-                return "media:" + mediaFp;
+                String pageKey = pageKeyOf(source.pageUrl);
+                return pageKey.isEmpty() ? "media:" + mediaFp
+                        : "stream:" + pageKey.length() + ":" + pageKey + mediaFp;
             }
         }
         return "uri:" + source.uri.toString();
