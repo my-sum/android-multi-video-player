@@ -692,6 +692,7 @@ public final class MainActivity extends Activity
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (com.local.multivideo.browser.LibraryBackup.handle(this, request, result, data)) return;
         if (request != PICK_VIDEOS || result != RESULT_OK || data == null) {
             return;
         }
