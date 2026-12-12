@@ -64,6 +64,8 @@ final class VideoPane {
         void onPaneSelected(VideoPane pane);
         void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry);
         void onOpenSourcePage(String pageUrl);
+        /** Fired once per source after the player actually starts advancing. */
+        default void onActualPlayback(VideoPane pane) {}
         boolean isSidebarOpen();
     }
 
@@ -132,6 +134,9 @@ final class VideoPane {
     private final Runnable hideOverlay = () -> setOverlayVisible(false);
 
     private ExoPlayer player;
+    private boolean playbackReported;
+    private boolean ended;
+    private long knownDuration;
     private Symbol playbackIcon;
     private long position;
     private boolean playWhenStarted = false;
@@ -202,8 +207,9 @@ final class VideoPane {
         openPageButton.setBackground(shape(context, ACCENT, 14, 0));
         openPageButton.setVisibility(View.GONE);
         openPageButton.setOnClickListener(clicked -> {
-            if (source != null && source.pageUrl != null && !source.pageUrl.isBlank()) {
-                stageCallbacks.onOpenSourcePage(source.pageUrl);
+            String page = this.source.pageUrl;
+            if (page != null && !page.isBlank()) {
+                stageCallbacks.onOpenSourcePage(page);
             }
         });
         LinearLayout.LayoutParams openPageLp = new LinearLayout.LayoutParams(WRAP, WRAP);
@@ -332,6 +338,27 @@ final class VideoPane {
         return source.title;
     }
 
+    long positionMs() {
+        return player == null ? position : player.getCurrentPosition();
+    }
+
+    long durationMs() {
+        return player != null && player.getDuration() > 0 ? player.getDuration() : knownDuration;
+    }
+
+    boolean hasEnded() {
+        return player == null ? ended : player.getPlaybackState() == Player.STATE_ENDED;
+    }
+
+    void seekToMs(long milliseconds) {
+        long duration = durationMs();
+        position = Math.max(0L, duration > 0 ? Math.min(duration, milliseconds) : milliseconds);
+        ended = false;
+        if (player != null) {
+            player.seekTo(position);
+        }
+    }
+
     void setSelected(boolean selected) {
         if (this.selected != selected) {
             this.selected = selected;
@@ -348,6 +375,10 @@ final class VideoPane {
         }
         this.source = newSource;
         this.position = 0;
+        this.knownDuration = 0;
+        this.ended = false;
+        this.playbackReported = false;
+        this.playbackIcon = null;
         this.playWhenStarted = false;
         this.aspectResolved = false;
         this.autoRefreshAttempted = false;
@@ -827,21 +858,34 @@ final class VideoPane {
                 .setAudioAttributes(MEDIA_AUDIO, false)
                 .build();
         applyAudio();
+        ExoPlayer current = player;
         player.addListener(new Player.Listener() {
             @Override
             public void onEvents(Player sourcePlayer, Player.Events events) {
+                if (sourcePlayer != player) {
+                    return;
+                }
+                if (sourcePlayer.getDuration() > 0) {
+                    knownDuration = sourcePlayer.getDuration();
+                }
+                if (!playbackReported && sourcePlayer.isPlaying()) {
+                    playbackReported = true;
+                    stageCallbacks.onActualPlayback(VideoPane.this);
+                }
                 updateControls();
                 playbackChanged.run();
             }
 
             @Override
             public void onVideoSizeChanged(VideoSize videoSize) {
-                updateVideoAspectRatio(videoSize);
+                if (player == current) {
+                    updateVideoAspectRatio(videoSize);
+                }
             }
 
             @Override
             public void onPlaybackStateChanged(int playbackState) {
-                if (playbackState == Player.STATE_READY) {
+                if (player == current && playbackState == Player.STATE_READY) {
                     autoRefreshAttempted = false;
                     refreshFailed = false;
                 }
@@ -849,7 +893,7 @@ final class VideoPane {
 
             @Override
             public void onPlayerError(PlaybackException error) {
-                if (!autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
+                if (player == current && !autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
                     autoRefreshAttempted = true;
                     beginSourceRefresh(false);
                 }
@@ -899,6 +943,7 @@ final class VideoPane {
             return;
         }
         position = player.getCurrentPosition();
+        ended = hasEnded();
         playWhenStarted = isPlayRequested();
         pausedForFocus = false;
         scrubbing = false;
@@ -1117,7 +1162,7 @@ final class VideoPane {
         }
     }
 
-    private boolean isPlayRequested() {
+    boolean isPlayRequested() {
         return player != null && (player.getPlayWhenReady() || pausedForFocus)
                 && player.getPlaybackState() != Player.STATE_ENDED && player.getPlayerError() == null;
     }
