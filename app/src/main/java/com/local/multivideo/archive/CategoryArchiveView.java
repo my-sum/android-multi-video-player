@@ -437,10 +437,12 @@ public final class CategoryArchiveView extends FrameLayout {
         editLp.setMarginEnd(dp(context, 6));
         detailHeader.addView(editRuleBtn, editLp);
 
-        detailAddAllBtn = button(context, R.string.archive_add_all_to_playlist, true);
+        detailAddAllBtn = button(context, R.string.bulk_manage, true);
         detailAddAllBtn.setTextSize(11);
         detailAddAllBtn.setPadding(dp(context, 10), 0, dp(context, 10), 0);
-        detailAddAllBtn.setOnClickListener(v -> addAllVisibleToPlaylist());
+        detailAddAllBtn.setOnClickListener(v ->
+                new AlertDialog.Builder(context).setItems(new String[]{"全部加入待播", "多选管理"},
+                        (d, i) -> { if (i == 0) addAllVisibleToPlaylist(); else chooseRows(); }).show());
         detailHeader.addView(detailAddAllBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 30)));
 
         detailPage.addView(detailHeader, new LinearLayout.LayoutParams(MATCH, WRAP));
@@ -874,6 +876,55 @@ public final class CategoryArchiveView extends FrameLayout {
                 .show();
     }
 
+    private void chooseRows() {
+        List<ArchivedVideo> rows = new ArrayList<>(visibleVideos);
+        String[] names = rows.stream().map(item -> categoryNames.getOrDefault(item.categoryId, "")
+                + " · " + item.source.title).toArray(String[]::new);
+        boolean[] checked = new boolean[rows.size()];
+        new AlertDialog.Builder(context).setTitle(R.string.bulk_manage)
+                .setMultiChoiceItems(names, checked, (d, i, value) -> checked[i] = value)
+                .setNeutralButton(R.string.select_all, (d,w) -> rowActions(rows))
+                .setPositiveButton(R.string.confirm, (d,w) -> {
+                    List<ArchivedVideo> selected = new ArrayList<>();
+                    for (int i = 0; i < rows.size(); i++) if (checked[i]) selected.add(rows.get(i));
+                    if (!selected.isEmpty()) rowActions(selected);
+                }).setNegativeButton(R.string.cancel, null).show();
+    }
+
+    private void rowActions(List<ArchivedVideo> rows) {
+        new AlertDialog.Builder(context).setTitle(context.getString(R.string.selected_total, rows.size()))
+                .setItems(new String[]{"加入待播", "复制到分类", "移动到分类", "从原分类删除"}, (d, action) -> {
+                    List<VideoSource> items = new ArrayList<>();
+                    for (ArchivedVideo row : rows) items.add(row.source);
+                    if (action == 0) {
+                        int added = playlistStore.addAll(items, false).size();
+                        callbacks.onArchivedVideoQueued(false);
+                        Toast.makeText(context, context.getString(R.string.archive_added_many_to_playlist, added),
+                                Toast.LENGTH_SHORT).show();
+                    } else if (action == 3) {
+                        new AlertDialog.Builder(context).setMessage(R.string.bulk_delete_confirm)
+                                .setPositiveButton(R.string.confirm, (a,b) -> deleteRows(rows))
+                                .setNegativeButton(R.string.cancel, null).show();
+                    } else {
+                        List<VideoCategory> categories = archiveStore.getCategories();
+                        new AlertDialog.Builder(context).setTitle(R.string.archive_pick_categories_title)
+                                .setItems(categories.stream().map(c -> c.name).toArray(String[]::new), (a,i) -> {
+                                    String id = categories.get(i).id;
+                                    if (action == 1) archiveStore.archiveBatch(id, items, false);
+                                    else archiveStore.changeMemberships(rows, id, false);
+                                }).setNegativeButton(R.string.cancel, null).show();
+                    }
+                }).setNegativeButton(R.string.cancel, null).show();
+    }
+
+    private void deleteRows(List<ArchivedVideo> rows) {
+        if (archiveStore.changeMemberships(rows, null, false)) {
+            new AlertDialog.Builder(context).setMessage(context.getString(R.string.removed_total, rows.size()))
+                    .setPositiveButton(R.string.undo, (d,w) -> archiveStore.changeMemberships(rows, null, true))
+                    .setNegativeButton(R.string.overlay_close, null).show();
+        }
+    }
+
     private void confirmDeleteVideo(ArchivedVideo item) {
         VideoCategory category = archiveStore.findCategoryById(item.categoryId);
         String catName = category == null ? "" : category.name;
@@ -882,9 +933,7 @@ public final class CategoryArchiveView extends FrameLayout {
                 .setTitle(R.string.archive_delete_video)
                 .setMessage(context.getString(R.string.archive_delete_video_confirm, catName, videoTitle))
                 .setPositiveButton(R.string.confirm, (dialog, which) -> {
-                    if (archiveStore.removeArchivedVideo(item.id)) {
-                        Toast.makeText(context, R.string.archive_video_deleted, Toast.LENGTH_SHORT).show();
-                    }
+                    deleteRows(List.of(item));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();

@@ -488,6 +488,37 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
         return addedCount;
     }
 
+    /** Delete/move specific membership rows only; preserving a video in its other categories. */
+    public boolean changeMemberships(List<ArchivedVideo> rows, String destination, boolean undoDelete) {
+        if (rows.isEmpty()) return false;
+        synchronized (this) {
+            if (destination != null && findCategoryById(destination) == null) return false;
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try {
+                for (ArchivedVideo row : rows) {
+                    if (row.categoryId.equals(destination)) continue;
+                    String target = undoDelete ? row.categoryId : destination;
+                    if (target != null) {
+                        if (findCategoryById(target) == null) continue;
+                        VideoSource source = row.source;
+                        boolean added = insertVideoLocked(db, target, dedupeKeyOf(source),
+                                pageKeyOf(source.pageUrl), source.toJson().toString(), row.matchedKeyword, row.archivedAt);
+                        if (!added && !getCategoryIdsContaining(source).contains(target)) return false;
+                    }
+                    if (!undoDelete) db.delete(TABLE_VIDEOS, "id = ?", new String[]{row.id});
+                }
+                db.setTransactionSuccessful();
+            } catch (JSONException error) {
+                return false;
+            } finally {
+                db.endTransaction();
+            }
+        }
+        notifyListeners();
+        return true;
+    }
+
     public boolean removeArchivedVideo(String archivedRowId) {
         if (archivedRowId == null || archivedRowId.isBlank()) {
             return false;
