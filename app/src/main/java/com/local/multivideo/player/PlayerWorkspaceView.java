@@ -966,7 +966,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     private void chooseLayout() {
-        String[] options = {"智能排列", "竖向单列", "一大多小", "紧凑四格", "均分网格"};
+        String[] options = {"智能排列", "竖向单列", "一大多小", "紧凑网格", "均分网格"};
         new AlertDialog.Builder(context).setTitle(R.string.layout_title)
                 .setSingleChoiceItems(options, displayPreferences.getInt(layoutKey(), 0), (d, index) -> {
                     displayPreferences.edit().putInt(layoutKey(), index).apply();
@@ -1190,8 +1190,9 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             return;
         }
         stage.bringChildToFront(pane.view);
-        pane.userAdjusted = true;
         if (!pane.maximized) {
+            pane.wasUserAdjusted = pane.userAdjusted;
+            pane.userAdjusted = true;
             pane.restoreX = pane.x;
             pane.restoreY = pane.y;
             pane.restoreWidth = pane.width;
@@ -1201,12 +1202,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
         } else {
             pane.maximized = false;
-            float w = clampWidth(pane.aspectRatio, pane.restoreWidth);
+            pane.userAdjusted = pane.wasUserAdjusted;
+            float w = clamp(pane.restoreWidth, 1f, maxPaneWidth(pane.aspectRatio));
             float h = w / pane.aspectRatio;
             float x = clamp(pane.restoreX, 0f, Math.max(0f, stageWidth - w));
             float y = clamp(pane.restoreY, 0f, Math.max(0f, stageHeight - h));
             pane.applyBounds(x, y, w);
         }
+        if (!pane.maximized) arrangeIfAutomatic();
         pane.captureRatios(stageWidth, stageHeight);
     }
 

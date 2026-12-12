@@ -12,7 +12,7 @@ import androidx.media3.common.util.UnstableApi;
 import java.util.List;
 
 /**
- * Edge/center snapping math and visual alignment guide overlay for the 4-pane player stage.
+ * Edge/center snapping math and visual alignment guide overlay for the player stage.
  */
 @UnstableApi
 final class StageSnapHelper {

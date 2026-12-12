@@ -98,6 +98,8 @@ final class VideoPane {
     float y;
     float width;
     boolean maximized;
+    boolean wasUserAdjusted;
+    private boolean thumbnailMode;
     float restoreX;
     float restoreY;
     float restoreWidth;
@@ -498,6 +500,11 @@ final class VideoPane {
         }
         view.setTranslationX(newX);
         view.setTranslationY(newY);
+        boolean small = !maximized && (pixelW < dp(context, 160) || pixelH < dp(context, 88));
+        if (small != thumbnailMode) {
+            thumbnailMode = small;
+            setDisplaySettings(showControls, showTitle, alwaysShowResize);
+        }
         boolean shouldShowTime = pixelW >= timeLabelMinWidthPx;
         if (wideEnoughForTime != shouldShowTime) {
             wideEnoughForTime = shouldShowTime;
@@ -569,6 +576,8 @@ final class VideoPane {
                     public boolean onSingleTapConfirmed(MotionEvent e) {
                         if (stageCallbacks.isSidebarOpen()) {
                             stageCallbacks.onPaneSelected(VideoPane.this);
+                        } else if (thumbnailMode) {
+                            stageCallbacks.onToggleMaximize(VideoPane.this);
                         } else if (!showControls || !showTitle) {
                             setOverlayVisible(!overlayVisible);
                         } else {
@@ -787,7 +796,7 @@ final class VideoPane {
         this.alwaysShowResize = alwaysShowResize;
 
         detach(closeButton);
-        header.setVisibility(showTitle ? View.VISIBLE : View.GONE);
+        header.setVisibility(showTitle && !thumbnailMode ? View.VISIBLE : View.GONE);
         if (showTitle) {
             header.addView(closeButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
         } else {
@@ -797,7 +806,7 @@ final class VideoPane {
     }
 
     private void updateResizeHandleVisibility() {
-        boolean visible = alwaysShowResize || showControls || overlayVisible || interacting;
+        boolean visible = !thumbnailMode && (alwaysShowResize || showControls || overlayVisible || interacting);
         resizeHandle.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
@@ -809,11 +818,12 @@ final class VideoPane {
 
     private void setOverlayVisible(boolean visible) {
         overlayVisible = visible;
-        controls.setVisibility(showControls || visible ? View.VISIBLE : View.GONE);
-        floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
+        controls.setVisibility(!thumbnailMode && (showControls || visible) ? View.VISIBLE : View.GONE);
+        floatingClose.setVisibility(!thumbnailMode && !showTitle && visible ? View.VISIBLE : View.GONE);
         updateResizeHandleVisibility();
         gestureLayer.setContentDescription(context.getString(
-                visible ? R.string.dismiss_controls : R.string.reveal_controls, source.title));
+                thumbnailMode ? R.string.expand_small_video :
+                        visible ? R.string.dismiss_controls : R.string.reveal_controls, source.title));
         updateProgress();
         scheduleOverlayHide();
     }
@@ -1212,7 +1222,7 @@ final class VideoPane {
     }
 
     void updateProgress() {
-        if (!showControls && !overlayVisible) {
+        if (thumbnailMode || (!showControls && !overlayVisible)) {
             return;
         }
         long duration = player == null ? 0 : player.getDuration();

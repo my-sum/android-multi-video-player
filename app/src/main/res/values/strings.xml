@@ -335,4 +335,5 @@
     <string name="discovery_metric_value">%1$d/%2$d</string>
     <string name="discovery_seeds_total">共 %1$d 个初始母网页（策略：HTTP HTML）</string>
     <string name="settings_bookmarks_total">快捷书签 (%1$d)</string>
+    <string name="expand_small_video">放大 %1$s，双击还原</string>
 </resources>
