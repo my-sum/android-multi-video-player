@@ -55,6 +55,7 @@ public final class BackgroundSniffService extends Service {
     private boolean taskRunning;
     private int batchAddedCount;
     private int batchFailedCount;
+    private int batchDuplicates;
     private String lastAddedTitle;
 
     public static void enqueue(Context context, String url, String title, Map<String, String> headers) {
@@ -178,8 +179,10 @@ public final class BackgroundSniffService extends Service {
                     if (added) {
                         batchAddedCount++;
                         lastAddedTitle = best.title;
+                    } else if (!task.autoCapture) {
+                        batchDuplicates++;
                     }
-                } else if (timedOut && !task.autoCapture) {
+                } else if (!task.autoCapture) {
                     batchFailedCount++;
                 }
                 currentTask = null;
@@ -201,6 +204,15 @@ public final class BackgroundSniffService extends Service {
     }
 
     private void finishAllAndStop() {
+        if (currentTask != null && !currentTask.autoCapture) {
+            batchFailedCount++;
+        }
+        for (SniffTask task : queue) {
+            if (!task.autoCapture) {
+                batchFailedCount++;
+            }
+        }
+        currentTask = null;
         queue.clear();
         if (sniffer != null) {
             sniffer.cancel();
@@ -244,7 +256,7 @@ public final class BackgroundSniffService extends Service {
     }
 
     private void postBatchSummaryNotification() {
-        if (notificationManager == null || (batchAddedCount == 0 && batchFailedCount == 0)) {
+        if (notificationManager == null || (batchAddedCount == 0 && batchFailedCount == 0 && batchDuplicates == 0)) {
             return;
         }
         String text;
@@ -256,6 +268,8 @@ public final class BackgroundSniffService extends Service {
             }
         } else if (batchAddedCount > 0) {
             text = getString(R.string.sniff_notif_partial, batchAddedCount, batchFailedCount, playlistStore.size());
+        } else if (batchFailedCount == 0) {
+            text = getString(R.string.share_already_exists);
         } else {
             text = getString(R.string.sniff_notif_failed);
         }
@@ -269,6 +283,7 @@ public final class BackgroundSniffService extends Service {
         notificationManager.notify(RESULT_NOTIFICATION_ID, notif);
         batchAddedCount = 0;
         batchFailedCount = 0;
+        batchDuplicates = 0;
         lastAddedTitle = null;
     }
 
