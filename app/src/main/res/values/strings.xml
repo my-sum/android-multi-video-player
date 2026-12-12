@@ -336,4 +336,19 @@
     <string name="discovery_seeds_total">共 %1$d 个初始母网页（策略：HTTP HTML）</string>
     <string name="settings_bookmarks_total">快捷书签 (%1$d)</string>
     <string name="expand_small_video">放大 %1$s，双击还原</string>
+    <string name="pane_limit">同屏路数</string>
+    <string name="pane_limit_value">%1$d 路</string>
+    <string name="pane_limit_action">同屏路数 · %1$d 路</string>
+    <string name="pane_limit_hint">可输入 %1$d–%2$d 路，默认 %3$d 路。路数越多，解码和内存占用越高。出现卡顿或黑屏时请减少路数。小窗轻点放大，双击还原。</string>
+    <string name="limit_minus">−</string>
+    <string name="limit_plus">+</string>
+    <string name="limit_lower">减少一路</string>
+    <string name="limit_raise">增加一路</string>
+    <string name="invalid_pane_limit">请输入 %1$d 到 %2$d 之间的整数</string>
+    <string name="limit_play">保存并播放</string>
+    <string name="limit_save">保存</string>
+    <string name="limit_save_only">仅保存</string>
+    <string name="limit_reduce">将保留前 %1$d 个窗格，关闭末尾 %2$d 个窗格。待播列表与已保存画布不变。确定继续？</string>
+    <string name="limit_restore">这个画布有 %1$d 路，当前上限为 %2$d 路。是否将上限调至 %1$d 路并恢复完整画布？</string>
+    <string name="limit_one_more">增加 1 路并打开（上限改为 %1$d 路）</string>
 </resources>

@@ -17,7 +17,7 @@ public class CanvasLayoutTest {
     }
 
     @Test public void cellsStayInsideCanvasWithoutOverlap() {
-        for (int mode = CanvasLayout.AUTO; mode <= CanvasLayout.GRID; mode++) for (int count = 1; count <= 16; count++)
+        for (int mode = CanvasLayout.AUTO; mode <= CanvasLayout.GRID; mode++) for (int count = 1; count <= CanvasLimit.MAX; count++)
             for (boolean mixed : new boolean[]{true, false}) for (int w : new int[]{100, 360, 720, 980}) {
                 int h = 1080 - w;
                 float[] ratios = new float[count];

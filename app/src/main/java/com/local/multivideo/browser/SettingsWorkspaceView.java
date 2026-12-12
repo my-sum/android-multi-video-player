@@ -59,6 +59,8 @@ public final class SettingsWorkspaceView extends FrameLayout {
         boolean isShowControls();
         boolean isShowTitles();
         boolean isSnapToEdges();
+        int getPaneLimit();
+        void onChoosePaneLimit();
         boolean isAlwaysShowResize();
         void onDisplaySettingChanged(boolean showBottomBar, boolean showControls,
                                      boolean showTitles, boolean snapToEdges, boolean alwaysShowResize);
@@ -109,6 +111,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private Switch controlsSwitch;
     private Switch titlesSwitch;
     private Switch snapSwitch;
+    private TextView paneLimitValue;
     private Switch resizeSwitch;
     private boolean bindingSwitches;
     private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
@@ -384,7 +387,10 @@ public final class SettingsWorkspaceView extends FrameLayout {
         content.addView(buildSectionLabel(R.string.settings_section_player), sectionLabelLp(true));
         LinearLayout playerCard = buildCard();
 
-        bottomBarSwitch = addDisplaySwitch(playerCard, R.string.show_bottom_bar, false);
+        paneLimitValue = text(context, 13, ACCENT);
+        playerCard.addView(buildNavRow(context.getString(R.string.pane_limit), paneLimitValue,
+                callbacks::onChoosePaneLimit));
+        bottomBarSwitch = addDisplaySwitch(playerCard, R.string.show_bottom_bar, true);
         controlsSwitch = addDisplaySwitch(playerCard, R.string.show_controls, true);
         titlesSwitch = addDisplaySwitch(playerCard, R.string.show_titles, true);
         snapSwitch = addDisplaySwitch(playerCard, R.string.snap_to_edges, true);
@@ -502,6 +508,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
 
         LinearLayout trailing = column(context);
         discoverySummaryText = text(context, 12, ACCENT);
+        paneLimitValue.setText(context.getString(R.string.pane_limit_value, callbacks.getPaneLimit()));
         discoverySummaryText.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         discoverySummaryText.setGravity(Gravity.END);
         trailing.addView(discoverySummaryText, new LinearLayout.LayoutParams(WRAP, WRAP));

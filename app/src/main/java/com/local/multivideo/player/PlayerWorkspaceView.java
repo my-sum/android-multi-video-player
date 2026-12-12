@@ -58,9 +58,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Self-contained 4-way freeform multi-video player workspace:
+ * Self-contained freeform multi-video player workspace:
  * - Freeform stage with drag, pinch-zoom, corner resize, edge snapping, and auto-tiling
- * - Shared audio focus coordination across up to 4 concurrent ExoPlayer panes
+ * - Shared audio focus coordination across concurrent ExoPlayer panes
  * - Floating toolbar, draggable reveal pill, add/display popups, and manual playlist sidebar
  */
 @OptIn(markerClass = UnstableApi.class)
@@ -75,7 +75,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         void onSetBottomBarVisible(boolean visible);
     }
 
-    private static final int CAPACITY = 4;
+    private int capacity;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final String DISPLAY_PREFS = "display";
@@ -87,7 +87,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     private final Context context;
     private final Callbacks callbacks;
-    private final List<VideoPane> panes = new ArrayList<>(CAPACITY);
+    private final List<VideoPane> panes = new ArrayList<>();
     private final int[] stageScreenLocation = new int[2];
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable updateProgress = new Runnable() {
@@ -131,6 +131,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private Button emptyPlayTogether;
     private final LinearLayout floatingToolbar;
     private Button add;
+    private Button emptyCapacity;
+    private TextView emptyDescription;
     private ImageButton playlistButton;
     private ImageButton displayButton;
     private final ImageButton revealPill;
@@ -179,6 +181,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         displayPreferences = context.getSharedPreferences(DISPLAY_PREFS, Context.MODE_PRIVATE);
         showToolbar = displayPreferences.getBoolean(SHOW_TOOLBAR, true);
         showControls = displayPreferences.getBoolean(SHOW_CONTROLS, true);
+        int savedLimit = displayPreferences.getInt(CanvasLimit.KEY, CanvasLimit.DEFAULT);
+        capacity = CanvasLimit.valid(savedLimit) ? savedLimit : CanvasLimit.DEFAULT;
         showTitles = displayPreferences.getBoolean(SHOW_TITLES, true);
         snapToEdges = displayPreferences.getBoolean(SNAP_TO_EDGES, true);
         alwaysShowResize = displayPreferences.getBoolean(ALWAYS_SHOW_RESIZE, false);
@@ -273,6 +277,21 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         closeSidebar();
         linkRefresher.cancelAll();
         for (VideoPane pane : panes) {
+        List<Bundle> saved = state.getParcelableArrayList("panes", Bundle.class);
+        if (saved != null && saved.size() > capacity) {
+            new AlertDialog.Builder(context)
+                    .setMessage(context.getString(R.string.limit_restore, saved.size(), capacity))
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.confirm, (dialog, which) -> {
+                        saveCapacity(saved.size());
+                        replaceCanvas(state);
+                    }).show();
+            return;
+        }
+        replaceCanvas(state);
+    }
+
+    private void replaceCanvas(Bundle state) {
             history.record(pane);
             pane.stop();
         }
@@ -293,7 +312,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             return;
         }
         int legacyAudio = state.getInt("audio", -1);
-        for (int index = 0; index < saved.size() && panes.size() < CAPACITY; index++) {
+        for (int index = 0; index < saved.size() && panes.size() < capacity; index++) {
             Bundle item = saved.get(index);
             VideoSource source = VideoSource.fromBundle(item, context.getString(R.string.unknown_video));
             if (source != null) {
@@ -409,7 +428,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     /** For direct player shortcuts only. Explicit single-video requests keep their own selection. */
     public void openPlaylistCanvas(boolean playTogether) {
         closeSidebar();
-        if ((panes.isEmpty() || playTogether) && panes.size() < CAPACITY) {
+        if ((panes.isEmpty() || playTogether) && panes.size() < capacity) {
             // A saved queue can outlive its one-shot pending stage requests.
             if (attachSourcesToStage(playlistStore.getAll()) > 0) refreshSidebar();
         }
@@ -474,6 +493,41 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 .putBoolean(SHOW_CONTROLS, controls)
                 .putBoolean(SHOW_TITLES, titles)
                 .putBoolean(SNAP_TO_EDGES, snap)
+    public int getCapacity() {
+        return capacity;
+    }
+
+    public void showCapacityDialog(Runnable onSaved) {
+        CanvasLimit.show(context, capacity, active && playlistStore.size() > 0, (limit, play) -> {
+            Runnable apply = () -> {
+                closeSidebar();
+                while (panes.size() > limit) remove(panes.get(panes.size() - 1));
+                saveCapacity(limit);
+                if (play && active) openPlaylistCanvas(true);
+                onSaved.run();
+            };
+            if (limit < panes.size()) {
+                new AlertDialog.Builder(context)
+                        .setMessage(context.getString(R.string.limit_reduce, limit, panes.size() - limit))
+                        .setNegativeButton(R.string.cancel, null)
+                        .setPositiveButton(R.string.confirm, (d, w) -> apply.run()).show();
+            } else {
+                apply.run();
+            }
+        });
+    }
+
+    private void saveCapacity(int limit) {
+        capacity = limit;
+        displayPreferences.edit().putInt(CanvasLimit.KEY, limit).apply();
+        updateStageChrome();
+        refreshSidebar();
+    }
+
+    private void chooseCapacity() {
+        showCapacityDialog(() -> {});
+    }
+
                 .putBoolean(ALWAYS_SHOW_RESIZE, alwaysResize)
                 .apply();
         if (paneChanged) {
@@ -501,8 +555,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         int addedOnStage = attachSourcesToStage(picked);
         refreshSidebar();
 
-        if (addedOnStage > 0 && addedOnStage < picked.size() && panes.size() == CAPACITY) {
-            toast(R.string.some_skipped, CAPACITY);
+        if (addedOnStage > 0 && addedOnStage < picked.size() && panes.size() == capacity) {
+            toast(R.string.some_skipped, capacity);
         } else if (addedOnStage > 0) {
             toast(R.string.added_to_playlist, playlistStore.size());
         } else if (!newlyAddedToPlaylist.isEmpty()) {
@@ -687,6 +741,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         Switch titlesSwitch = styledSwitch(context, R.string.show_titles, showTitles);
         panel.addView(titlesSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
 
+        menuAction(panel, R.string.pane_limit, this::chooseCapacity)
+                .setText(context.getString(R.string.pane_limit_action, capacity));
         Switch snapSwitch = styledSwitch(context, R.string.snap_to_edges, snapToEdges);
         panel.addView(snapSwitch, new LinearLayout.LayoutParams(MATCH, switchHeight));
 
@@ -772,7 +828,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         });
     }
 
-    private void menuAction(LinearLayout panel, int label, Runnable action) {
+    private Button menuAction(LinearLayout panel, int label, Runnable action) {
         Button item = button(context, label, false);
         item.setOnClickListener(v -> {
             if (displayMenu != null) displayMenu.dismiss();
@@ -786,11 +842,13 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private LinearLayout createEmptyState(int actionHeight, int gap) {
         LinearLayout outer = column(context);
         outer.setGravity(Gravity.CENTER);
+            if (addMenu != null) addMenu.dismiss();
 
         LinearLayout card = column(context);
         card.setGravity(Gravity.CENTER);
         card.setPadding(dp(context, 24), dp(context, 28), dp(context, 24), dp(context, 28));
         card.setBackground(shape(context, PANEL, 22, BORDER));
+        return item;
         int iconSize = dp(context, compact ? 52 : 76);
         card.addView(logo(), new LinearLayout.LayoutParams(iconSize, iconSize));
 
@@ -803,7 +861,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         card.addView(heading, headingLayout);
 
         TextView detail = text(context, 14, SECONDARY);
-        detail.setText(context.getString(R.string.empty_description, CAPACITY));
+        emptyDescription = detail;
         detail.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams detailLayout = new LinearLayout.LayoutParams(WRAP, WRAP);
         detailLayout.topMargin = dp(context, 6);
@@ -848,6 +906,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     private ImageView logo() {
+        emptyCapacity = menuAction(card, R.string.pane_limit, this::chooseCapacity);
         ImageView icon = new ImageView(context);
         icon.setImageResource(R.drawable.ic_duoniao_logo);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -860,11 +919,13 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         stage.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
         floatingToolbar.setVisibility(hasVideos && showToolbar ? View.VISIBLE : View.GONE);
         revealPill.setVisibility(hasVideos && !showToolbar ? View.VISIBLE : View.GONE);
-        add.setText(context.getString(R.string.add_count, panes.size(), CAPACITY));
+        add.setText(context.getString(R.string.add_count, panes.size(), capacity));
+        emptyCapacity.setText(context.getString(R.string.pane_limit_action, capacity));
+        emptyDescription.setText(context.getString(R.string.empty_description, capacity));
         if (emptyPlaylistButton != null && playlistStore != null) {
             int plCount = playlistStore.size();
             emptyPlayTogether.setVisibility(plCount > 0 ? View.VISIBLE : View.GONE);
-            emptyPlayTogether.setText(context.getString(R.string.play_together_count, Math.min(plCount, CAPACITY)));
+            emptyPlayTogether.setText(context.getString(R.string.play_together_count, Math.min(plCount, capacity)));
             int discCount = discoveryStore == null ? 0 : discoveryStore.getActiveCount();
             boolean hasSeeds = discoveryConfigStore != null && discoveryConfigStore.size() > 0;
             emptyPlaylistButton.setVisibility((plCount > 0 || discCount > 0 || hasSeeds) ? View.VISIBLE : View.GONE);
@@ -976,7 +1037,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     private void placeAdditionalPane(VideoPane pane, int index) {
-        int slot = Math.min(index, CAPACITY - 1);
+        int slot = Math.min(index, capacity - 1);
         pane.slotIndex = slot;
         pane.slotTotal = Math.max(2, panes.size());
         fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
@@ -1445,14 +1506,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 settings.lowWatermark,
                 !discoveryConfigStore.getEnabled().isEmpty(),
                 snap);
-        sidebar.render(playlistStore.getAll(), discState, targetIndex, targetTitle, activeMap, panes.size() < CAPACITY);
+        sidebar.render(playlistStore.getAll(), discState, targetIndex, targetTitle, activeMap, panes.size() < capacity);
     }
 
     private void handleDiscoveredItemClick(DiscoveredVideo item) {
         if (item == null || item.source == null) {
             return;
         }
-        if (selectedPane == null && panes.size() >= CAPACITY && findPane(item.source) == null) {
+        if (selectedPane == null && panes.size() >= capacity && findPane(item.source) == null) {
             offerReplacement(item.source, item, false);
             return;
         }
@@ -1510,14 +1571,23 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     private void offerReplacement(VideoSource source, DiscoveredVideo discovery, boolean playNow) {
         List<VideoPane> targets = new ArrayList<>(panes);
-        String[] labels = new String[targets.size()];
+        int extra = capacity < CanvasLimit.MAX ? 1 : 0;
+        String[] labels = new String[targets.size() + extra];
+        if (extra > 0) labels[0] = context.getString(R.string.limit_one_more, capacity + 1);
         for (int i = 0; i < targets.size(); i++) {
-            labels[i] = context.getString(R.string.replace_target_named, i + 1, targets.get(i).getSource().selectionLabel());
+            labels[i + extra] = context.getString(R.string.replace_target_named, i + 1, targets.get(i).getSource().selectionLabel());
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context)
                 .setTitle(context.getString(R.string.full_choose_target, source.selectionLabel()))
                 .setItems(labels, (dialog, i) -> {
-                    VideoPane target = targets.get(i);
+                    if (i < extra) {
+                        if (panes.size() >= capacity && capacity < CanvasLimit.MAX) saveCapacity(capacity + 1);
+                        openSourceInNewPane(source);
+                        VideoPane added = findPane(source);
+                        if (playNow && added != null) added.setPlaying(true);
+                        return;
+                    }
+                    VideoPane target = targets.get(i - extra);
                     if (!panes.contains(target)) return;
                     replacePane(target, source, playNow);
                     closeSidebar();
@@ -1595,7 +1665,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             closeSidebar();
             return;
         }
-        if (panes.size() >= CAPACITY) {
+        if (panes.size() >= capacity) {
             offerReplacement(source, null, false);
             return;
         }
@@ -1792,6 +1862,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         EditText input = new EditText(context);
         input.setHint(R.string.paste_links_hint);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        Button limit = menuAction(panel, R.string.pane_limit, this::chooseCapacity);
+        limit.setText(context.getString(R.string.pane_limit_action, capacity));
         input.setMinLines(3);
         input.setMaxLines(6);
         input.setGravity(Gravity.TOP | Gravity.START);
@@ -1871,7 +1943,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             return;
         }
         if (addedOnStage > 0 && addedOnStage < pending.size()) {
-            toast(R.string.some_skipped, CAPACITY);
+            toast(R.string.some_skipped, capacity);
         } else if (addedOnStage > 0) {
             toast(R.string.added_to_playlist, playlistStore.size());
         } else {
@@ -1885,7 +1957,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             if (panes.stream().anyMatch(pane -> pane.getUri().equals(source.uri))) {
                 continue;
             }
-            if (panes.size() == CAPACITY) {
+            if (panes.size() >= capacity) {
                 break;
             }
             VideoPane pane = createPane(source);

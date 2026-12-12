@@ -61,7 +61,7 @@ final class CanvasLibrary {
         ArrayList<Bundle> saved = new ArrayList<>();
         try {
             JSONArray data = new JSONArray(prefs.getString(key, "[]"));
-            for (int i = 0; i < data.length() && saved.size() < 4; i++) {
+            for (int i = 0; i < data.length() && saved.size() < CanvasLimit.MAX; i++) {
                 JSONObject item = data.getJSONObject(i);
                 VideoSource source = VideoSource.fromJson(item.optJSONObject("source"));
                 if (source == null) continue;

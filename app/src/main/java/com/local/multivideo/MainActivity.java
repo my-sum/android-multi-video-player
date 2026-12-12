@@ -265,7 +265,7 @@ public final class MainActivity extends Activity
         browserWorkspace = new BrowserWorkspaceView(this, this);
         modeHost.addView(browserWorkspace, new FrameLayout.LayoutParams(MATCH, MATCH));
 
-        // 2. Embedded 4-way multi-video player workspace
+        // 2. Embedded multi-video player workspace
         playerWorkspace = new PlayerWorkspaceView(this, this, landscape, compact);
         playerWorkspace.setVisibility(View.GONE);
         modeHost.addView(playerWorkspace, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -932,3 +932,13 @@ public final class MainActivity extends Activity
         }
     }
 }
+    public int getPaneLimit() {
+        return playerWorkspace.getCapacity();
+    }
+
+    @Override
+    public void onChoosePaneLimit() {
+        playerWorkspace.showCapacityDialog(settingsWorkspace::refresh);
+    }
+
+    @Override

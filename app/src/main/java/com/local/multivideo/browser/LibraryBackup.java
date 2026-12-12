@@ -13,6 +13,7 @@ import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.discovery.DiscoveryConfigStore;
 import com.local.multivideo.discovery.DiscoverySeed;
 import com.local.multivideo.player.PlaylistStore;
+import com.local.multivideo.player.CanvasLimit;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -27,7 +28,7 @@ public final class LibraryBackup {
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final Map<String, List<String>> OPTIONS = Map.of(
             "display", List.of("show_controls","show_titles","show_bottom_bar","show_toolbar",
-                    "snap_to_edges","always_show_resize","swipe_video","canvas_landscape","canvas_portrait"),
+                    "snap_to_edges","always_show_resize","swipe_video","canvas_landscape","canvas_portrait", CanvasLimit.KEY),
             "browser_workspace_prefs", List.of("search_engine","desktop_ua","ad_block"),
             "discovery_limits", List.of("wifi","battery"),
             "discovery_filters", List.of("hosts","words","categories"));
@@ -218,6 +219,9 @@ public final class LibraryBackup {
                     JSONArray filters = settings.getJSONArray(key);
                     for (int i = 0; i < filters.length(); i++)
                         if (!(filters.get(i) instanceof String)) throw new JSONException("Invalid filter");
+                } else if (key.equals(CanvasLimit.KEY)) {
+                    if (!(value instanceof Integer limit) || !CanvasLimit.valid(limit))
+                        throw new JSONException("Invalid pane limit");
                 } else if (key.startsWith("canvas_") || key.equals("search_engine")) {
                     if (!(value instanceof Integer index) || index < 0 || index > (key.startsWith("canvas_") ? 4 : 2))
                         throw new JSONException("Invalid selection");
@@ -269,7 +273,7 @@ public final class LibraryBackup {
                 }
                 if (group.getKey().equals("discovery_filters")) {
                     editor.putStringSet(key,new LinkedHashSet<>(values(settings.getJSONArray(key))));
-                } else if (key.startsWith("canvas_") || key.equals("search_engine")) {
+                } else if (key.equals(CanvasLimit.KEY) || key.startsWith("canvas_") || key.equals("search_engine")) {
                     editor.putInt(key, settings.getInt(key));
                 } else editor.putBoolean(key, settings.getBoolean(key));
             }
