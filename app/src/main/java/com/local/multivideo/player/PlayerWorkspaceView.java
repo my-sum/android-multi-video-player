@@ -1666,7 +1666,24 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (pending.isEmpty()) {
             return;
         }
+        java.util.Set<String> playNow = playlistStore.takePlayRequests();
+        pending.sort(java.util.Comparator.comparing(source -> !playNow.contains(source.id)));
         int addedOnStage = attachSourcesToStage(pending);
+        if (!playNow.isEmpty()) {
+            VideoSource overflow = null;
+            for (VideoSource source : pending) {
+                if (!playNow.contains(source.id)) continue;
+                VideoPane pane = findPane(source);
+                if (pane == null) {
+                    if (overflow == null) overflow = source;
+                } else {
+                    stage.bringChildToFront(pane.view);
+                    pane.setPlaying(true);
+                }
+            }
+            if (overflow != null) offerReplacement(overflow, null, true);
+            return;
+        }
         if (addedOnStage > 0 && addedOnStage < pending.size()) {
             toast(R.string.some_skipped, CAPACITY);
         } else if (addedOnStage > 0) {

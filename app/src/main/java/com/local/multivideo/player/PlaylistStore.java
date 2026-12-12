@@ -32,6 +32,8 @@ public final class PlaylistStore {
     private final SharedPreferences prefs;
     private final List<VideoSource> items = new ArrayList<>();
     private final LinkedHashSet<String> pendingStageIds = new LinkedHashSet<>();
+    // An explicit play action is only valid in this process. Never autoplay a stale request on launch.
+    private final LinkedHashSet<String> playNow = new LinkedHashSet<>();
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
 
     private PlaylistStore(Context appContext) {
@@ -128,6 +130,7 @@ public final class PlaylistStore {
         boolean newlyAdded = false;
         synchronized (this) {
             VideoSource existing = findByUri(source.uri);
+            playNow.add(existing == null ? source.id : existing.id);
             if (existing == null) {
                 items.add(source);
                 pendingStageIds.add(source.id);
@@ -267,12 +270,19 @@ public final class PlaylistStore {
         synchronized (this) {
             hadItems = !items.isEmpty();
             items.clear();
+            playNow.clear();
             pendingStageIds.clear();
             persist();
         }
         if (hadItems) {
             notifyListeners();
         }
+    }
+
+    synchronized Set<String> takePlayRequests() {
+        Set<String> requested = new LinkedHashSet<>(playNow);
+        playNow.clear();
+        return requested;
     }
 
     public synchronized List<VideoSource> consumePendingForStage() {

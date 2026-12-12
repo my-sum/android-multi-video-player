@@ -1671,7 +1671,8 @@ public final class BrowserWorkspaceView extends LinearLayout {
     private void commitSelectedVideos(BrowserTab tab, boolean openPlayerNow) {
         int newlyAdded = 0;
         for (VideoSource src : tab.detectedVideos) {
-            if (cardSelectedIds.contains(src.id) && playlistStore.add(src, true)) {
+            if (cardSelectedIds.contains(src.id)
+                    && (openPlayerNow ? playlistStore.addOrStage(src) : playlistStore.add(src, false))) {
                 newlyAdded++;
             }
         }
