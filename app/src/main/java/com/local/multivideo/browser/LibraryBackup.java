@@ -209,7 +209,21 @@ public final class LibraryBackup {
         for (int i=0; i<seeds.length(); i++) if (!isWeb(seeds.getJSONObject(i).getString("startUrl")))
             throw new JSONException("Invalid source");
         json.getJSONObject("discovery");
-        for (String group : OPTIONS.keySet()) json.getJSONObject(group);
+        for (var group : OPTIONS.entrySet()) {
+            JSONObject settings = json.getJSONObject(group.getKey());
+            for (String key : group.getValue()) {
+                if (!settings.has(key)) continue;
+                Object value = settings.get(key);
+                if (group.getKey().equals("discovery_filters")) {
+                    JSONArray filters = settings.getJSONArray(key);
+                    for (int i = 0; i < filters.length(); i++)
+                        if (!(filters.get(i) instanceof String)) throw new JSONException("Invalid filter");
+                } else if (key.startsWith("canvas_") || key.equals("search_engine")) {
+                    if (!(value instanceof Integer index) || index < 0 || index > (key.startsWith("canvas_") ? 4 : 2))
+                        throw new JSONException("Invalid selection");
+                } else if (!(value instanceof Boolean)) throw new JSONException("Invalid option");
+            }
+        }
     }
 
     static void merge(Context c, JSONObject json) throws JSONException {
@@ -248,14 +262,16 @@ public final class LibraryBackup {
             JSONObject settings = json.getJSONObject(group.getKey());
             SharedPreferences.Editor editor = c.getSharedPreferences(group.getKey(),0).edit();
             for (String key : group.getValue()) {
-                if (!settings.has(key)) continue;
+                // Version 1 stores only explicitly changed settings. Missing keys use app defaults.
+                if (!settings.has(key)) {
+                    editor.remove(key);
+                    continue;
+                }
                 if (group.getKey().equals("discovery_filters")) {
-                    JSONArray strings = settings.optJSONArray(key);
-                    if (strings != null) editor.putStringSet(key,new LinkedHashSet<>(values(strings)));
+                    editor.putStringSet(key,new LinkedHashSet<>(values(settings.getJSONArray(key))));
                 } else if (key.startsWith("canvas_") || key.equals("search_engine")) {
-                    int value = settings.optInt(key,-1);
-                    if (value >= 0 && value <= (key.startsWith("canvas_") ? 4 : 2)) editor.putInt(key,value);
-                } else if (settings.opt(key) instanceof Boolean enabled) editor.putBoolean(key,enabled);
+                    editor.putInt(key, settings.getInt(key));
+                } else editor.putBoolean(key, settings.getBoolean(key));
             }
             editor.apply();
         }
