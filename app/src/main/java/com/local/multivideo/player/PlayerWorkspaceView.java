@@ -57,6 +57,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Self-contained freeform multi-video player workspace:
@@ -91,6 +92,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private final List<VideoPane> panes = new ArrayList<>();
     private final int[] stageScreenLocation = new int[2];
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable deferredReleaseTask = this::releasePanesForBackground;
     private final Runnable updateProgress = new Runnable() {
         @Override
         public void run() {
@@ -116,6 +118,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private final PlaybackTools playbackTools;
     private final WatchHistory history;
     private final CanvasLibrary library;
+    private final CanvasSeedDialogs seedDialogs;
     private long nextCheckpoint;
     private final PlaylistStore.Listener playlistListener = () -> handler.post(this::onPlaylistUpdated);
     private final VideoCacheStore.Listener cacheListener = () -> handler.post(this::onCacheUpdated);
@@ -219,6 +222,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         setBackgroundColor(BACKGROUND);
 
         stage = new FrameLayout(context);
+        seedDialogs = new CanvasSeedDialogs(stage, panes, playbackTools);
         stage.setBackgroundColor(VIDEO);
         stage.setClipChildren(true);
         stage.setOnClickListener(view -> onStageClick());
@@ -298,6 +302,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     private void replaceCanvas(Bundle state) {
+        clearCanvas();
+        restoreState(state, false);
+        if (active && hostStarted) panes.forEach(VideoPane::start);
+        stage.post(this::syncStageLayout);
+        library.checkpoint(stageWidth, stageHeight);
+    }
+
+    private void clearCanvas() {
         closeSidebar();
         cancelPaneRefreshes();
         for (VideoPane pane : panes) {
@@ -307,12 +319,71 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         panes.clear();
         playbackTools.onPanesChanged();
         stage.removeAllViews();
-        restoreState(state);
-        if (active && hostStarted) panes.forEach(VideoPane::start);
-        stage.post(this::syncStageLayout);
+    }
+
+    private void showSeedImport() {
+        seedDialogs.showImport(capacity, this::importSeed);
+    }
+
+    private void importSeed(CanvasSeed seed, boolean append) {
+        int needed = seed.windows().size() + (append ? panes.size() : 0);
+        if (!CanvasLimit.valid(needed)) {
+            toast(R.string.canvas_seed_full, CanvasLimit.MAX);
+            return;
+        }
+        List<VideoSource> sources = new ArrayList<>();
+        List<VideoSource> directSources = new ArrayList<>();
+        for (CanvasSeed.Window window : seed.windows()) {
+            CanvasSeed.Media media = window.source();
+            String mediaUri = media.isPageOnly() ? media.pageUrl() : media.uri();
+            VideoSource source = VideoSource.web(mediaUri, media.title(), media.mimeType(),
+                    media.headers(), media.pageUrl(), null);
+            sources.add(source);
+            if (!media.isPageOnly()) {
+                directSources.add(source);
+            }
+        }
+        if (needed > capacity) saveCapacity(needed);
+        if (!append) clearCanvas();
+        else closeSidebar();
+
+        // Keep window numbering independent of the visual stacking order.
+        List<VideoPane> imported = new ArrayList<>();
+        Map<Integer, VideoPane> layers = new TreeMap<>();
+        for (int i = 0; i < sources.size(); i++) {
+            CanvasSeed.Window window = seed.windows().get(i);
+            VideoPane pane = createPane(sources.get(i));
+            pane.restoreSeed(window);
+            imported.add(pane);
+            layers.put(window.layer(), pane);
+        }
+        panes.addAll(imported);
+        layers.values().forEach(pane -> stage.addView(pane.view));
+        playbackTools.restoreSeed(seed, imported);
+        syncPaneCounts();
+        updateStageChrome();
+        if (stageWidth > 0 && stageHeight > 0) imported.forEach(this::applySavedBounds);
+        if (active && hostStarted) imported.forEach(VideoPane::start);
+        library.checkpoint(stageWidth, stageHeight);
+        if (!directSources.isEmpty()) playlistStore.addAll(directSources, false);
+        refreshSidebar();
+    }
+
+    public void restoreLastSession() {
+        if (!panes.isEmpty()) {
+            return;
+        }
+        Bundle saved = library.loadLastSession();
+        if (saved != null) {
+            restoreState(saved, false);
+        }
     }
 
     public void restoreState(Bundle state) {
+        restoreState(state, true);
+    }
+
+    public void restoreState(Bundle state, boolean restorePlayback) {
         if (state == null) {
             return;
         }
@@ -326,11 +397,16 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             VideoSource source = VideoSource.fromBundle(item, context.getString(R.string.unknown_video));
             if (source != null) {
                 VideoPane pane = createPane(source);
-                pane.restore(item, index == legacyAudio);
+                Bundle paneState = restorePlayback ? item : new Bundle(item);
+                if (!restorePlayback) {
+                    paneState.putBoolean("play", false);
+                }
+                pane.restore(paneState, index == legacyAudio);
                 panes.add(pane);
                 stage.addView(pane.view);
             }
         }
+        syncPaneCounts();
         updateStageChrome();
         refreshSidebar();
     }
@@ -375,8 +451,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         hostStarted = true;
         active = isActiveWorkspace;
         if (active) {
+            handler.removeCallbacks(deferredReleaseTask);
+            syncPaneCounts();
             for (VideoPane pane : panes) {
-                pane.start();
+                pane.resumeFromWorkspaceEnter();
             }
             handler.removeCallbacks(updateProgress);
             handler.post(updateProgress);
@@ -396,8 +474,10 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     public void onHostStop() {
         library.checkpoint(stageWidth, stageHeight);
         panes.forEach(history::record);
+        history.flush();
         hostStarted = false;
         handler.removeCallbacks(updateProgress);
+        handler.removeCallbacks(deferredReleaseTask);
         if (displayMenu != null) {
             displayMenu.dismiss();
         }
@@ -418,6 +498,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     public void onHostDestroy() {
+        handler.removeCallbacks(deferredReleaseTask);
+        history.flush();
         cancelPaneRefreshes();
         playlistStore.removeListener(playlistListener);
         VideoCacheStore.get(context).removeListener(cacheListener);
@@ -427,10 +509,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     public void onWorkspaceEntered() {
+        handler.removeCallbacks(deferredReleaseTask);
         active = true;
         if (hostStarted) {
+            syncPaneCounts();
             for (VideoPane pane : panes) {
-                pane.start();
+                pane.resumeFromWorkspaceEnter();
             }
             handler.removeCallbacks(updateProgress);
             handler.post(updateProgress);
@@ -454,13 +538,35 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     public void onWorkspaceExited() {
         library.checkpoint(stageWidth, stageHeight);
         panes.forEach(history::record);
+        history.flush();
         active = false;
         closeSidebar();
         handler.removeCallbacks(updateProgress);
+        handler.removeCallbacks(deferredReleaseTask);
+        boolean releaseNow = PlaybackProfile.shouldReleaseImmediatelyOnExit(panes.size());
         for (VideoPane pane : panes) {
-            pane.setPlaying(false);
+            pane.suspendForWorkspaceExit(releaseNow);
+        }
+        if (!releaseNow && !panes.isEmpty()) {
+            handler.postDelayed(deferredReleaseTask, PlaybackProfile.DEFERRED_EXIT_RELEASE_DELAY_MS);
         }
         abandonAudioFocus();
+    }
+
+    private void releasePanesForBackground() {
+        if (active || panes.isEmpty()) {
+            return;
+        }
+        for (VideoPane pane : panes) {
+            pane.releasePlayerForBackground();
+        }
+    }
+
+    private void syncPaneCounts() {
+        int count = Math.max(1, panes.size());
+        for (VideoPane pane : panes) {
+            pane.setActivePaneCount(count);
+        }
     }
 
     public boolean handleBackPressed() {
@@ -823,6 +929,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             panel.addView(reset, new LinearLayout.LayoutParams(MATCH, dp(context, 36)));
         }
 
+        menuAction(panel, R.string.canvas_seed_generate, seedDialogs::generate);
+        menuAction(panel, R.string.canvas_seed_import, this::showSeedImport);
         menuAction(panel, R.string.layout_title, this::chooseLayout);
         menuAction(panel, R.string.pt_tools, () -> playbackTools.show(selectedPane));
         menuAction(panel, R.string.canvas_library, () -> library.show(stageWidth, stageHeight));
@@ -914,6 +1022,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         card.addView(emptyPlaylistButton, plLayout);
         emptyCapacity = menuAction(card, R.string.pane_limit, this::chooseCapacity);
         menuAction(card, R.string.canvas_library, () -> library.show(stageWidth, stageHeight));
+        menuAction(card, R.string.canvas_seed_import, this::showSeedImport);
         menuAction(card, R.string.watch_history, this::showHistory);
 
         LinearLayout.LayoutParams cardLayout = new LinearLayout.LayoutParams(
@@ -979,23 +1088,20 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         for (int index = 0; index < panes.size(); index++) {
             VideoPane pane = panes.get(index);
             if (pane.hasSavedRatios) {
-                float targetW = clamp(pane.savedWidthRatio * stageWidth, 1f, maxPaneWidth(pane.aspectRatio));
-                float targetH = targetW / pane.aspectRatio;
-                float targetX = clamp(pane.savedXRatio * stageWidth, 0f, Math.max(0f, stageWidth - targetW));
-                float targetY = clamp(pane.savedYRatio * stageHeight, 0f, Math.max(0f, stageHeight - targetH));
-                pane.hasSavedRatios = false;
-                pane.maximized = false;
-                pane.applyBounds(targetX, targetY, targetW);
+                applySavedBounds(pane);
             } else if (!pane.placed) {
                 placeAdditionalPane(pane, index);
-            } else {
-                float targetW = clampWidth(pane.aspectRatio, pane.width);
-                float targetH = targetW / pane.aspectRatio;
-                float targetX = clamp(pane.x, 0f, Math.max(0f, stageWidth - targetW));
-                float targetY = clamp(pane.y, 0f, Math.max(0f, stageHeight - targetH));
-                pane.applyBounds(targetX, targetY, targetW);
             }
         }
+    }
+
+    private void applySavedBounds(VideoPane pane) {
+        boolean cropped = pane.savedHeightRatio > 0 && pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM;
+        CanvasLayout.Box box = CanvasLayout.restore(stageWidth, stageHeight, pane.savedXRatio,
+                pane.savedYRatio, pane.savedWidthRatio, pane.savedHeightRatio, pane.aspectRatio, cropped);
+        pane.hasSavedRatios = false;
+        pane.maximized = false;
+        pane.applyBounds(box.x(), box.y(), box.width(), cropped ? box.height() : 0f);
     }
 
     private void arrangeIfAutomatic() {
@@ -1032,10 +1138,15 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         for (int i = 0; i < panes.size(); i++) ratios[i] = panes.get(i).aspectRatio;
         CanvasLayout.Box box = CanvasLayout.cell(displayPreferences.getInt(layoutKey(), 0),
                 areaW, areaH, gap, slotIndex, slotTotal, ratios);
-        float fitW = Math.max(1f, Math.min(box.width(), box.height() * pane.aspectRatio));
-        float fitH = fitW / pane.aspectRatio;
-        pane.applyBounds(areaLeft + box.x() + (box.width() - fitW) / 2,
-                areaTop + box.y() + (box.height() - fitH) / 2, fitW);
+        if (pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+            pane.applyBounds(areaLeft + box.x(), areaTop + box.y(),
+                    Math.max(1f, box.width()), Math.max(1f, box.height()));
+        } else {
+            float fitW = Math.max(1f, Math.min(box.width(), box.height() * pane.aspectRatio));
+            float fitH = fitW / pane.aspectRatio;
+            pane.applyBounds(areaLeft + box.x() + (box.width() - fitW) / 2,
+                    areaTop + box.y() + (box.height() - fitH) / 2, fitW);
+        }
     }
 
     private String layoutKey() {
@@ -1090,10 +1201,17 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (stageWidth <= 0 || stageHeight <= 0 || !pane.placed) {
             return;
         }
+        if (pane.userAdjusted && pane.hasExplicitHeight() && pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+            return;
+        }
         if (pane.maximized) {
-            float maxW = maxPaneWidth(aspectRatio);
-            float maxH = maxW / aspectRatio;
-            pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            if (pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+                pane.applyBounds(0f, 0f, stageWidth, stageHeight);
+            } else {
+                float maxW = maxPaneWidth(aspectRatio);
+                float maxH = maxW / aspectRatio;
+                pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            }
             return;
         }
         if (!pane.userAdjusted && pane.slotIndex >= 0 && pane.slotTotal > 0) {
@@ -1113,9 +1231,47 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     }
 
     @Override
+    public void onVideoTransformChanged(VideoPane pane) {
+        if (stageWidth <= 0 || stageHeight <= 0 || !pane.placed) {
+            return;
+        }
+        if (pane.maximized) {
+            if (pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+                pane.applyBounds(0f, 0f, stageWidth, stageHeight);
+            } else {
+                float maxW = maxPaneWidth(pane.aspectRatio);
+                float maxH = maxW / pane.aspectRatio;
+                pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            }
+            return;
+        }
+        if (!pane.userAdjusted && pane.slotIndex >= 0 && pane.slotTotal > 0) {
+            if (panes.stream().anyMatch(p -> p.userAdjusted || p.maximized)) {
+                fitPaneIntoSlot(pane, pane.slotIndex, pane.slotTotal);
+            } else {
+                arrangeAllInSlots();
+            }
+            return;
+        }
+        float oldHeight = pane.view.getHeight() > 0 ? pane.view.getHeight() : pane.height();
+        float centerX = pane.x + pane.width / 2f;
+        float centerY = pane.y + oldHeight / 2f;
+        float newW = clampWidth(pane.aspectRatio, pane.width);
+        float newH = newW / pane.aspectRatio;
+        float newX = clamp(centerX - newW / 2f, 0f, Math.max(0f, stageWidth - newW));
+        float newY = clamp(centerY - newH / 2f, 0f, Math.max(0f, stageHeight - newH));
+        pane.applyBounds(newX, newY, newW);
+        pane.captureRatios(stageWidth, stageHeight);
+    }
+
+    @Override
     public void onDragStart(VideoPane pane) {
+        boolean wasMaximized = pane.maximized;
         pane.maximized = false;
         pane.userAdjusted = true;
+        if (wasMaximized) {
+            pane.onMaximizeStateChanged();
+        }
         dragRawX = pane.x;
         dragRawY = pane.y;
     }
@@ -1146,7 +1302,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             guideY = sy.guide;
         }
         snapGuide.setGuides(guideX, guideY);
-        pane.applyBounds(clamp(finalX, 0f, maxX), clamp(finalY, 0f, maxY), w);
+        pane.applyBounds(clamp(finalX, 0f, maxX), clamp(finalY, 0f, maxY), w, pane.explicitHeight);
     }
 
     @Override
@@ -1157,8 +1313,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     @Override
     public void onPinchStart(VideoPane pane) {
+        boolean wasMaximized = pane.maximized;
         pane.maximized = false;
         pane.userAdjusted = true;
+        if (wasMaximized) {
+            pane.onMaximizeStateChanged();
+        }
         pinchRawX = pane.x;
         pinchRawY = pane.y;
         pinchRawW = pane.width;
@@ -1173,7 +1333,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         float focusX = focusRawX - stageScreenLocation[0];
         float focusY = focusRawY - stageScreenLocation[1];
 
-        float ar = pane.aspectRatio;
+        float ar = pane.effectiveBoxAspect();
+        boolean preserveExplicit = pane.hasExplicitHeight();
         float oldW = Math.max(1f, pinchRawW);
         float oldH = oldW / ar;
         float maxW = maxPaneWidth(ar);
@@ -1212,7 +1373,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         pane.applyBounds(
                 clamp(finalX, 0f, Math.max(0f, stageWidth - finalW)),
                 clamp(finalY, 0f, Math.max(0f, stageHeight - finalH)),
-                finalW);
+                finalW,
+                preserveExplicit ? finalH : 0f);
     }
 
     @Override
@@ -1223,8 +1385,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
 
     @Override
     public void onCornerResizeStart(VideoPane pane) {
+        boolean wasMaximized = pane.maximized;
         pane.maximized = false;
         pane.userAdjusted = true;
+        if (wasMaximized) {
+            pane.onMaximizeStateChanged();
+        }
     }
 
     @Override
@@ -1232,7 +1398,8 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         if (stageWidth <= 0 || stageHeight <= 0) {
             return;
         }
-        float ar = pane.aspectRatio;
+        float ar = pane.effectiveBoxAspect();
+        boolean preserveExplicit = pane.hasExplicitHeight();
         float minW = minPaneWidth(ar);
         float maxWAtAnchor = Math.min(stageWidth - pane.x, (stageHeight - pane.y) * ar);
         float effectiveMax = Math.max(minW, Math.min(maxPaneWidth(ar), maxWAtAnchor));
@@ -1252,7 +1419,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         float height = width / ar;
         float clampedX = clamp(pane.x, 0f, Math.max(0f, stageWidth - width));
         float clampedY = clamp(pane.y, 0f, Math.max(0f, stageHeight - height));
-        pane.applyBounds(clampedX, clampedY, width);
+        pane.applyBounds(clampedX, clampedY, width, preserveExplicit ? height : 0f);
     }
 
     @Override
@@ -1273,19 +1440,33 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             pane.restoreX = pane.x;
             pane.restoreY = pane.y;
             pane.restoreWidth = pane.width;
+            pane.restoreExplicitHeight = pane.explicitHeight;
             pane.maximized = true;
-            float maxW = maxPaneWidth(pane.aspectRatio);
-            float maxH = maxW / pane.aspectRatio;
-            pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            if (pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+                pane.applyBounds(0f, 0f, stageWidth, stageHeight);
+            } else {
+                float maxW = maxPaneWidth(pane.aspectRatio);
+                float maxH = maxW / pane.aspectRatio;
+                pane.applyBounds((stageWidth - maxW) / 2f, (stageHeight - maxH) / 2f, maxW);
+            }
         } else {
             pane.maximized = false;
             pane.userAdjusted = pane.wasUserAdjusted;
-            float w = clamp(pane.restoreWidth, 1f, maxPaneWidth(pane.aspectRatio));
-            float h = w / pane.aspectRatio;
-            float x = clamp(pane.restoreX, 0f, Math.max(0f, stageWidth - w));
-            float y = clamp(pane.restoreY, 0f, Math.max(0f, stageHeight - h));
-            pane.applyBounds(x, y, w);
+            if (pane.restoreExplicitHeight > 0f && pane.getScaleMode() == VideoTransform.ScaleMode.ZOOM) {
+                float w = clamp(pane.restoreWidth, 1f, stageWidth);
+                float h = clamp(pane.restoreExplicitHeight, 1f, stageHeight);
+                float x = clamp(pane.restoreX, 0f, Math.max(0f, stageWidth - w));
+                float y = clamp(pane.restoreY, 0f, Math.max(0f, stageHeight - h));
+                pane.applyBounds(x, y, w, h);
+            } else {
+                float w = clamp(pane.restoreWidth, 1f, maxPaneWidth(pane.aspectRatio));
+                float h = w / pane.aspectRatio;
+                float x = clamp(pane.restoreX, 0f, Math.max(0f, stageWidth - w));
+                float y = clamp(pane.restoreY, 0f, Math.max(0f, stageHeight - h));
+                pane.applyBounds(x, y, w);
+            }
         }
+        pane.onMaximizeStateChanged();
         if (!pane.maximized) arrangeIfAutomatic();
         pane.captureRatios(stageWidth, stageHeight);
     }
@@ -1336,6 +1517,46 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 }
             }
         });
+    }
+
+    @Override
+    public void onRequestSeedResolve(
+            VideoPane pane,
+            VideoSource placeholderSource,
+            String matchHint,
+            boolean manualRetry) {
+        if (pane == null || placeholderSource == null || !panes.contains(pane)) {
+            return;
+        }
+        final String sourceId = placeholderSource.id;
+        linkRefresher.resolveFromPage(pane, placeholderSource, matchHint, manualRetry, java.util.Set.of(),
+                new VideoLinkRefresher.Callback() {
+                    @Override
+                    public void onStageChanged(VideoLinkRefresher.Stage stage) {
+                        if (panes.contains(pane) && sourceId.equals(pane.getSource().id)
+                                && pane.isPendingSeedResolve()) {
+                            pane.onSourceRefreshStageChanged(stage == VideoLinkRefresher.Stage.LIGHT_JS);
+                        }
+                    }
+
+                    @Override
+                    public void onRefreshed(VideoSource refreshedSource) {
+                        if (panes.contains(pane) && sourceId.equals(pane.getSource().id)
+                                && pane.isPendingSeedResolve()) {
+                            pane.applyRefreshedSource(refreshedSource);
+                            playlistStore.addAll(List.of(refreshedSource), false);
+                            refreshSidebar();
+                        }
+                    }
+
+                    @Override
+                    public void onRefreshFailed() {
+                        if (panes.contains(pane) && sourceId.equals(pane.getSource().id)
+                                && pane.isPendingSeedResolve()) {
+                            pane.onSourceRefreshFailed();
+                        }
+                    }
+                });
     }
 
     @Override
@@ -1636,6 +1857,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         pane.replaceSource(source);
         pane.seekToMs(history.resumeAt(source));
         if (playNow) pane.setPlaying(true);
+        library.checkpoint(stageWidth, stageHeight);
         refreshSidebar();
     }
 
@@ -1880,6 +2102,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             showPasteLinksDialog();
         });
         panel.addView(pasteBtn, new LinearLayout.LayoutParams(MATCH, dp(context, 38)));
+        menuAction(panel, R.string.canvas_seed_import, this::showSeedImport);
         Button limit = menuAction(panel, R.string.pane_limit, this::chooseCapacity);
         limit.setText(context.getString(R.string.pane_limit_action, capacity));
 
@@ -1994,6 +2217,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         }
         int addedCount = panes.size() - originalSize;
         if (addedCount > 0) {
+            syncPaneCounts();
             updateStageChrome();
             if (stageWidth > 0 && stageHeight > 0) {
                 if (originalSize == 0 || panes.stream().noneMatch(p -> p.userAdjusted || p.maximized)) {
@@ -2004,11 +2228,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                     }
                 }
             }
-            if (hostStarted) {
+            if (hostStarted && active) {
                 for (int index = originalSize; index < panes.size(); index++) {
                     panes.get(index).start();
                 }
             }
+            library.checkpoint(stageWidth, stageHeight);
         }
         return addedCount;
     }
@@ -2103,10 +2328,12 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         linkRefresher.cancelForTag(pane);
         history.record(pane);
         panes.remove(pane);
+        syncPaneCounts();
         playbackTools.onPanesChanged();
         pane.stop();
         stage.removeView(pane.view);
         arrangeIfAutomatic();
+        library.checkpoint(stageWidth, stageHeight);
         updateStageChrome();
         refreshSidebar();
         onPlaybackChanged();

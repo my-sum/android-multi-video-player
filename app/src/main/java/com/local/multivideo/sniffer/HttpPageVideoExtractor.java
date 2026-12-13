@@ -32,9 +32,9 @@ import java.util.zip.GZIPInputStream;
  * optionally follows up to two embedded player {@code <iframe>} URLs over pure HTTP.</p>
  */
 public final class HttpPageVideoExtractor {
-    private static final int CONNECT_TIMEOUT_MS = 4_500;
-    private static final int READ_TIMEOUT_MS = 5_500;
-    private static final int MAX_HTML_BYTES = 512 * 1024;
+    private static final int CONNECT_TIMEOUT_MS = 5_000;
+    private static final int READ_TIMEOUT_MS = 7_000;
+    private static final int MAX_HTML_BYTES = 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_IFRAME_HOPS = 2;
     private static final int MAX_URLS = 16;
@@ -51,7 +51,14 @@ public final class HttpPageVideoExtractor {
             Pattern.CASE_INSENSITIVE);
 
     private static final Pattern JSON_MEDIA_FIELD_PATTERN = Pattern.compile(
-            "\"(?:contentUrl|playUrl|videoUrl|video_url|hlsUrl|hls_url|m3u8Url|m3u8_url|streamUrl|stream_url|mp4Url|play_url|src|file|url)\"\\s*:\\s*\"([^\"]{8,1200})\"",
+            "[\"']?(?:contentUrl|playUrl|videoUrl|video_url|hlsUrl|hls_url|m3u8Url|m3u8_url|streamUrl|stream_url|mp4Url|play_url|src|file|url)[\"']?\\s*:\\s*[\"']([^\"']{8,1200})[\"']",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern BASE64_HTTP_URL_PATTERN = Pattern.compile(
+            "[\"'](aHR0c[A-Za-z0-9+/=_-]{16,1000})[\"']");
+
+    private static final Pattern VIDEO_TAG_SIGNAL_PATTERN = Pattern.compile(
+            "<video\\b|<meta[^>]+property=[\"']og:video",
             Pattern.CASE_INSENSITIVE);
 
     private static final Pattern ABSOLUTE_MEDIA_URL_PATTERN = Pattern.compile(
@@ -164,7 +171,7 @@ public final class HttpPageVideoExtractor {
     /**
      * Pure-Java HTML media extractor (unit-testable without Android runtime).
      */
-    static List<String> extractMediaUrlsFromHtml(String html, String baseUrl) {
+    public static List<String> extractMediaUrlsFromHtml(String html, String baseUrl) {
         if (html == null || html.isBlank()) {
             return Collections.emptyList();
         }
@@ -186,10 +193,70 @@ public final class HttpPageVideoExtractor {
             } catch (Exception ignored) {
             }
         }
+
+        Matcher b64Matcher = BASE64_HTTP_URL_PATTERN.matcher(html);
+        while (b64Matcher.find() && urls.size() < MAX_URLS) {
+            String decoded = tryDecodeBase64Url(b64Matcher.group(1));
+            if (decoded != null) {
+                String resolved = cleanAndResolveUrl(decoded, baseUrl);
+                if (resolved != null && looksLikeMediaUrl(resolved) && !RefreshMatch.isLikelyAdUrl(resolved)) {
+                    urls.add(resolved);
+                }
+            }
+        }
         return new ArrayList<>(urls);
     }
 
-    static List<String> extractPlayerIframeUrls(String html, String baseUrl) {
+    /**
+     * Checks whether raw HTML strongly indicates an embedded video player (even if the final stream
+     * URL is fetched dynamically via JS/API).
+     */
+    public static boolean hasVideoPlayerSignal(String html, String baseUrl) {
+        if (html == null || html.isBlank()) {
+            return false;
+        }
+        if (VIDEO_TAG_SIGNAL_PATTERN.matcher(html).find()) {
+            return true;
+        }
+        if (!extractMediaUrlsFromHtml(html, baseUrl).isEmpty()) {
+            return true;
+        }
+        List<String> iframes = extractPlayerIframeUrls(html, baseUrl);
+        for (String iframe : iframes) {
+            if (containsAny(iframe.toLowerCase(Locale.ROOT), PLAYER_IFRAME_HINTS)) {
+                return true;
+            }
+        }
+        String lower = html.toLowerCase(Locale.ROOT);
+        return lower.contains("player_aaaa") || lower.contains("dplayer")
+                || lower.contains("artplayer") || lower.contains("video-js")
+                || lower.contains("hls.min.js") || lower.contains("jwplayer")
+                || lower.contains("xgplayer") || lower.contains("plyr");
+    }
+
+    private static String tryDecodeBase64Url(String raw) {
+        if (raw == null || raw.length() < 16) {
+            return null;
+        }
+        try {
+            String normalized = raw.replace('-', '+').replace('_', '/');
+            int mod = normalized.length() % 4;
+            if (mod != 0) {
+                normalized = normalized + "====".substring(mod);
+            }
+            byte[] decoded = java.util.Base64.getDecoder().decode(normalized);
+            String text = new String(decoded, StandardCharsets.UTF_8).trim();
+            if (text.contains("%3A") || text.contains("%3a")) {
+                text = URLDecoder.decode(text, StandardCharsets.UTF_8.name()).trim();
+            }
+            String lower = text.toLowerCase(Locale.ROOT);
+            return (lower.startsWith("http://") || lower.startsWith("https://")) ? text : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static List<String> extractPlayerIframeUrls(String html, String baseUrl) {
         if (html == null || html.isBlank()) {
             return Collections.emptyList();
         }
@@ -239,7 +306,7 @@ public final class HttpPageVideoExtractor {
         }
     }
 
-    static String cleanAndResolveUrl(String raw, String baseUrl) {
+    public static String cleanAndResolveUrl(String raw, String baseUrl) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
@@ -280,7 +347,7 @@ public final class HttpPageVideoExtractor {
         }
     }
 
-    static boolean looksLikeMediaUrl(String url) {
+    public static boolean looksLikeMediaUrl(String url) {
         if (url == null || url.isBlank()) {
             return false;
         }

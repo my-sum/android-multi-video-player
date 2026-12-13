@@ -8,4 +8,39 @@
     <string name="archive_category_and_title">「%1$s」%2$s</string>
     <string name="archive_count_title">%1$s (%2$d)</string>
     <string name="archive_filter_title">%1$s (%2$d/%3$d)</string>
+
+    <!-- Compound rule syntax & dry-run preview -->
+    <string name="rule_syntax_hint">高级语法：逗号/换行=OR，+必含，-排除，/正则/i，site:域名，dur&gt;=秒，min&lt;=分</string>
+    <string name="rule_preview_btn">试跑预览</string>
+    <string name="rule_preview_scanning">正在试跑匹配当前片库…</string>
+    <string name="rule_preview_result">当前片库命中 %1$d / %2$d 条</string>
+    <string name="rule_preview_discovery_result">偏好命中 %1$d 条 · 屏蔽 %2$d 条（共扫描 %3$d 条）</string>
+    <string name="rule_preview_none">当前片库暂未命中（共扫描 %1$d 条）</string>
+    <string name="rule_preview_invalid_regex">⚠ 无效正则已安全忽略：%1$s</string>
+
+    <!-- Multi-dimensional library filter & sort -->
+    <string name="lib_filter_cached">仅已缓存</string>
+    <string name="lib_filter_unwatched">未看完</string>
+    <string name="lib_filter_duration">时长</string>
+    <string name="lib_filter_dur_all">全部时长</string>
+    <string name="lib_filter_dur_short">&lt;3分</string>
+    <string name="lib_filter_dur_medium">3–15分</string>
+    <string name="lib_filter_dur_long">&gt;15分</string>
+    <string name="lib_filter_format">格式</string>
+    <string name="lib_filter_fmt_all">全部格式</string>
+    <string name="lib_filter_fmt_hls">HLS</string>
+    <string name="lib_filter_fmt_mp4">MP4</string>
+    <string name="lib_filter_fmt_local">本地</string>
+    <string name="lib_filter_domain">来源</string>
+    <string name="lib_filter_domain_all">全部来源</string>
+    <string name="lib_filter_domain_item">%1$s (%2$d)</string>
+    <string name="lib_filter_reset">重置</string>
+    <string name="lib_sort_prefix">排序:%1$s</string>
+    <string name="lib_sort_title">排序方式</string>
+    <string name="lib_sort_newest">最新添加</string>
+    <string name="lib_sort_discovered">最新发现</string>
+    <string name="lib_sort_interest">兴趣分最高</string>
+    <string name="lib_sort_duration">时长从长到短</string>
+    <string name="lib_sort_az">标题 A–Z</string>
+    <string name="lib_sort_progress">观看进度</string>
 </resources>

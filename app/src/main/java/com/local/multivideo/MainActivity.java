@@ -149,8 +149,10 @@ public final class MainActivity extends Activity
 
         buildScreen(landscape, compact);
         if (state != null) {
-            playerWorkspace.restoreState(state);
+            playerWorkspace.restoreState(state, false);
             appMode = state.getInt("app_mode", state.getBoolean("in_player_mode", false) ? MODE_PLAYER : MODE_BROWSER);
+        } else {
+            playerWorkspace.restoreLastSession();
         }
         syncAppModeUi();
         applyImmersiveSystemBars();
@@ -280,6 +282,9 @@ public final class MainActivity extends Activity
         if (playerWorkspace != null) {
             playerWorkspace.onHostStop();
         }
+        if (browserWorkspace != null) {
+            browserWorkspace.saveSessionNow();
+        }
         root.setKeepScreenOn(false);
         super.onStop();
     }
@@ -301,6 +306,9 @@ public final class MainActivity extends Activity
         super.onSaveInstanceState(state);
         if (playerWorkspace != null) {
             playerWorkspace.saveState(state);
+        }
+        if (browserWorkspace != null) {
+            browserWorkspace.saveSessionNow();
         }
         state.putInt("app_mode", appMode);
     }
@@ -416,7 +424,6 @@ public final class MainActivity extends Activity
         playNavBtn.setOnClickListener(v -> {
             clearOmniboxFocus();
             switchAppMode(MODE_PLAYER);
-            playerWorkspace.openPlaylistCanvas(false);
         });
         playNavIcon = new ImageView(this);
         playNavIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -842,7 +849,6 @@ public final class MainActivity extends Activity
     @Override
     public void onOpenPlayerRequested() {
         switchAppMode(MODE_PLAYER);
-        playerWorkspace.openPlaylistCanvas(true);
     }
 
     @Override
@@ -1002,6 +1008,13 @@ public final class MainActivity extends Activity
         setBottomBarVisible(showBottomBarVal);
         if (playerWorkspace != null) {
             playerWorkspace.applyDisplaySettings(showControlsVal, showTitlesVal, snapToEdgesVal, alwaysShowResizeVal);
+        }
+    }
+
+    @Override
+    public void onClearWebViewCacheRequested() {
+        if (browserWorkspace != null) {
+            browserWorkspace.clearWebCache();
         }
     }
 }

@@ -30,13 +30,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Lightweight, non-blocking background video sniffer:
+ * Background video sniffer combining pure-HTTP extraction and an offscreen WebView pass:
  * <ul>
- *   <li>Runs pure background-thread HTTP extraction ({@link HttpPageVideoExtractor}) first or in
- *       parallel without touching the UI thread.</li>
- *   <li>When JS execution is needed, uses a tiny (360×640), resource-blocked offscreen WebView
- *       (no images, no CSS, no fonts, no media segments, no ads, no layout reflows, no
- *       MutationObserver storms) and immediately pauses Chromium when idle.</li>
+ *   <li>Stage 0: Direct media URL instant recognition.</li>
+ *   <li>Stage 1: Pure background-thread HTTP extraction ({@link HttpPageVideoExtractor}).</li>
+ *   <li>Stage 2: Compact offscreen WebView with:
+ *       <ul>
+ *         <li>{@code fetch} / {@code XHR} request URL, Content-Type MIME, and JSON/text response-body sniffing</li>
+ *         <li>Smart lazy-player activation (scroll + safe single click on common play overlays)</li>
+ *         <li>Automatic cross-origin player {@code <iframe>} follow-up with original Referer</li>
+ *       </ul>
+ *   </li>
  * </ul>
  */
 public final class PageVideoSniffer {
@@ -45,13 +49,17 @@ public final class PageVideoSniffer {
         void onCompleted(List<VideoSource> hits, boolean timedOut);
     }
 
-    private static final long PAGE_TIMEOUT_MS = 7_500L;
+    private static final long PAGE_TIMEOUT_MS = 12_000L;
     private static final long SETTLE_AFTER_HIT_MS = 1_000L;
-    private static final long EARLY_STOP_AFTER_LOAD_MS = 2_800L;
+    private static final long EARLY_STOP_AFTER_LOAD_MS = 4_500L;
+    private static final long IFRAME_STOP_AFTER_LOAD_MS = 3_500L;
     private static final int MAX_HITS = 10;
+    private static final int MAX_IFRAME_FOLLOWS = 2;
 
+    // Note: Keep .css unblocked because some modern web players require non-zero layout dimensions
+    // before initializing HLS/DASH playback. Still block heavy images, fonts, ads, and segments.
     private static final String[] BLOCKED_EXTENSIONS = {
-            ".css", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+            ".woff", ".woff2", ".ttf", ".otf", ".eot",
             ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif",
             ".ts", ".m4s", ".m4a", ".aac", ".mp3", ".ogg", ".wav", ".flac",
             ".vtt", ".srt", ".ass", ".map"
@@ -66,45 +74,137 @@ public final class PageVideoSniffer {
             "analytics.", "telemetry.", "tracker."
     };
 
-    // Lightweight JS hook: captures fetch/XHR media URLs and inspects <video>/<source>
-    // WITHOUT MutationObserver storms or getBoundingClientRect() layout reflows.
+    private static final String[] IGNORED_IFRAME_KEYWORDS = {
+            "doubleclick.net", "googlesyndication.com", "googletagmanager.com",
+            "googleadservices.com", "facebook.com/plugins", "ads.", "adserver.",
+            "analytics.", "tracker.", "recaptcha", "hcaptcha", "turnstile", "comment",
+            "disqus", "about:blank"
+    };
+
+    private static final String[] PLAYER_IFRAME_HINTS = {
+            "player", "embed", "video", "/play", "stream", "vod", "hls", "m3u8",
+            "dplayer", "artplayer", "jwplayer", "iframe", "media", "watch"
+    };
+
+    // JS hook: captures fetch/XHR media URLs, Content-Type MIME streams, AND media URLs embedded
+    // inside JSON/text API response bodies (e.g. /api/video/info returning {"m3u8": "..."}).
     private static final String LIGHT_HOOK_JS = """
             (function() {
               if (!window.MultiVideoSniffer || window.__mvLightHooked) return;
               window.__mvLightHooked = true;
+              var MEDIA_RE = /(?:https?(?:\\\\u002[fF]|\\\\\\/|\\/){2}|\\/\\/)[^\\s"'<>\\\\]+?\\.(?:m3u8|mpd|mp4|webm|m4v)(?:(?:\\?|\\\\u003[fF])[^\\s"'<>\\\\]*)?/gi;
+              function unescapeUrl(raw) {
+                return raw.replace(/\\\\\\//g, '/').replace(/\\\\u002[fF]/g, '/').replace(/\\\\u0026/g, '&').replace(/\\\\u003[fF]/g, '?').replace(/\\\\u003[dD]/g, '=');
+              }
               function looksLikeMedia(u) {
                 if (!u || typeof u !== 'string') return false;
                 var l = u.toLowerCase();
                 return l.indexOf('.m3u8') >= 0 || l.indexOf('.mpd') >= 0
                   || l.indexOf('.mp4') >= 0 || l.indexOf('.webm') >= 0
                   || l.indexOf('.m4v') >= 0 || l.indexOf('format=m3u8') >= 0
-                  || l.indexOf('mime=video') >= 0;
+                  || l.indexOf('type=m3u8') >= 0 || l.indexOf('mime=video') >= 0;
               }
-              function report(u) {
+              function isMediaMime(ct) {
+                if (!ct || typeof ct !== 'string') return false;
+                var l = ct.toLowerCase();
+                return l.indexOf('mpegurl') >= 0 || l.indexOf('dash+xml') >= 0 || l.indexOf('video/') === 0;
+              }
+              function isTextLikeMime(ct) {
+                if (!ct || typeof ct !== 'string') return true;
+                var l = ct.toLowerCase();
+                return l.indexOf('json') >= 0 || l.indexOf('text') >= 0 || l.indexOf('javascript') >= 0
+                  || l.indexOf('xml') >= 0 || l.indexOf('mpegurl') >= 0;
+              }
+              function report(u, mime) {
                 if (!u || typeof u !== 'string') return;
-                var t = u.trim();
+                var t = unescapeUrl(u.trim());
                 if (!t || t.startsWith('blob:') || t.startsWith('data:')) return;
                 try {
                   var full = new URL(t, window.location.href).href;
-                  if (looksLikeMedia(full)) {
-                    window.MultiVideoSniffer.onVideoFound(full, document.title || '', '', '');
+                  if (mime || looksLikeMedia(full)) {
+                    window.MultiVideoSniffer.onVideoFound(full, document.title || '', '', mime || '');
                   }
                 } catch (e) {}
+              }
+              function scanTextBody(txt) {
+                if (!txt || typeof txt !== 'string' || txt.length > 320000) return;
+                if (txt.indexOf('#EXTM3U') === 0) return;
+                var matches = txt.match(MEDIA_RE);
+                if (!matches) return;
+                var limit = Math.min(matches.length, 8);
+                for (var i = 0; i < limit; i++) {
+                  report(matches[i], '');
+                }
               }
               try {
                 var origFetch = window.fetch;
                 if (typeof origFetch === 'function') {
                   window.fetch = function(input) {
-                    try { report(typeof input === 'string' ? input : (input && input.url)); } catch (e) {}
-                    return origFetch.apply(this, arguments);
+                    var reqUrl = (typeof input === 'string') ? input : (input && input.url);
+                    try { report(reqUrl, ''); } catch (e) {}
+                    var p = origFetch.apply(this, arguments);
+                    try {
+                      if (p && typeof p.then === 'function') {
+                        p.then(function(res) {
+                          try {
+                            if (!res) return;
+                            var ct = res.headers ? (res.headers.get('content-type') || '') : '';
+                            var finalUrl = res.url || reqUrl || '';
+                            if (isMediaMime(ct)) {
+                              report(finalUrl, ct.split(';')[0].trim());
+                              return;
+                            }
+                            if (isTextLikeMime(ct) && res.clone) {
+                              res.clone().text().then(function(body) {
+                                if (body && body.indexOf('#EXTM3U') === 0 && finalUrl) {
+                                  report(finalUrl, 'application/vnd.apple.mpegurl');
+                                } else {
+                                  scanTextBody(body);
+                                }
+                              }).catch(function() {});
+                            }
+                          } catch (e) {}
+                        }).catch(function() {});
+                      }
+                    } catch (e) {}
+                    return p;
                   };
                 }
               } catch (e) {}
               try {
                 var origOpen = XMLHttpRequest.prototype.open;
+                var origSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.open = function(method, url) {
-                  try { report(String(url)); } catch (e) {}
+                  try {
+                    this.__mvUrl = String(url || '');
+                    report(this.__mvUrl, '');
+                  } catch (e) {}
                   return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                  try {
+                    if (!this.__mvLoadBound) {
+                      this.__mvLoadBound = true;
+                      this.addEventListener('load', function() {
+                        try {
+                          var ct = this.getResponseHeader ? (this.getResponseHeader('content-type') || '') : '';
+                          var finalUrl = this.responseURL || this.__mvUrl || '';
+                          if (isMediaMime(ct)) {
+                            report(finalUrl, ct.split(';')[0].trim());
+                            return;
+                          }
+                          if ((!this.responseType || this.responseType === 'text') && this.responseText) {
+                            if (this.responseText.indexOf('#EXTM3U') === 0 && finalUrl) {
+                              report(finalUrl, 'application/vnd.apple.mpegurl');
+                            } else if (isTextLikeMime(ct)) {
+                              scanTextBody(this.responseText);
+                            }
+                          }
+                        } catch (e) {}
+                      });
+                    }
+                  } catch (e) {}
+                  return origSend.apply(this, arguments);
                 };
               } catch (e) {}
             })();
@@ -119,6 +219,7 @@ public final class PageVideoSniffer {
                 if (!t || t.startsWith('blob:') || t.startsWith('data:') || t.startsWith('javascript:')) return '';
                 try { return new URL(t, base || window.location.href).href; } catch (e) { return ''; }
               }
+              var foundAnyMediaSrc = false;
               function scanDoc(doc, base) {
                 if (!doc) return;
                 var docTitle = doc.title || document.title || '';
@@ -129,18 +230,27 @@ public final class PageVideoSniffer {
                   var poster = v.poster || '';
                   if (v.currentSrc) {
                     var u1 = resolveUrl(v.currentSrc, base);
-                    if (u1) window.MultiVideoSniffer.onVideoFound(u1, title, resolveUrl(poster, base), '');
+                    if (u1) {
+                      foundAnyMediaSrc = true;
+                      window.MultiVideoSniffer.onVideoFound(u1, title, resolveUrl(poster, base), '');
+                    }
                   }
                   if (v.src) {
                     var u2 = resolveUrl(v.src, base);
-                    if (u2) window.MultiVideoSniffer.onVideoFound(u2, title, resolveUrl(poster, base), '');
+                    if (u2) {
+                      foundAnyMediaSrc = true;
+                      window.MultiVideoSniffer.onVideoFound(u2, title, resolveUrl(poster, base), '');
+                    }
                   }
                   var sources = v.querySelectorAll('source');
                   for (var j = 0; j < sources.length; j++) {
                     var s = sources[j];
                     if (s.src) {
                       var u3 = resolveUrl(s.src, base);
-                      if (u3) window.MultiVideoSniffer.onVideoFound(u3, title, resolveUrl(poster, base), s.type || '');
+                      if (u3) {
+                        foundAnyMediaSrc = true;
+                        window.MultiVideoSniffer.onVideoFound(u3, title, resolveUrl(poster, base), s.type || '');
+                      }
                     }
                   }
                   try {
@@ -151,14 +261,45 @@ public final class PageVideoSniffer {
                     }
                   } catch (e) {}
                 }
+                var metas = doc.querySelectorAll('meta[property^="og:video"], meta[name="twitter:player:stream"]');
+                for (var m = 0; m < metas.length; m++) {
+                  var mc = resolveUrl(metas[m].getAttribute('content') || '', base);
+                  if (mc) window.MultiVideoSniffer.onVideoFound(mc, docTitle, '', '');
+                }
                 var iframes = doc.querySelectorAll('iframe');
                 for (var f = 0; f < iframes.length; f++) {
+                  var frame = iframes[f];
+                  var fsrc = resolveUrl(frame.getAttribute('src') || frame.getAttribute('data-src') || '', base);
+                  if (fsrc && window.MultiVideoSniffer.onIframeFound) {
+                    var w = frame.offsetWidth || parseInt(frame.getAttribute('width') || '0', 10) || 0;
+                    var h = frame.offsetHeight || parseInt(frame.getAttribute('height') || '0', 10) || 0;
+                    window.MultiVideoSniffer.onIframeFound(fsrc, w, h);
+                  }
                   try {
-                    if (iframes[f].contentDocument) scanDoc(iframes[f].contentDocument, iframes[f].src || base);
+                    if (frame.contentDocument) scanDoc(frame.contentDocument, fsrc || base);
                   } catch (e) {}
                 }
               }
               try { scanDoc(document, window.location.href); } catch (e) {}
+              if (!foundAnyMediaSrc && !window.__mvPlayActivated) {
+                window.__mvPlayActivated = true;
+                try {
+                  var selectors = [
+                    '.vjs-big-play-button', '.dplayer-play-icon', '.dplayer-bezel-icon',
+                    '.art-state', '.plyr__control--overlaid', '.xgplayer-start', '.jw-display-icon-container',
+                    '[class*="play-btn"]', '[class*="playBtn"]', '[class*="play_btn"]',
+                    '[class*="play-icon"]', '[aria-label*="Play" i]', '[aria-label*="播放"]',
+                    'button[title*="播放"]', 'video'
+                  ];
+                  for (var k = 0; k < selectors.length; k++) {
+                    var el = document.querySelector(selectors[k]);
+                    if (el && typeof el.click === 'function') {
+                      el.click();
+                      break;
+                    }
+                  }
+                } catch (e) {}
+              }
             })();
             """;
 
@@ -167,12 +308,16 @@ public final class PageVideoSniffer {
     private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
     private final List<VideoSource> activeHits = new ArrayList<>();
     private final Set<String> webViewHitUrls = new LinkedHashSet<>();
+    private final List<String> candidateIframes = new ArrayList<>();
+    private final Set<String> triedIframeUrls = new LinkedHashSet<>();
 
     private WebView hiddenWebView;
     private String defaultMobileUa;
     private volatile String webUserAgent = VideoSniffer.cleanMobileUserAgent(null);
     private volatile String activePageUrl = "";
     private volatile String activePageTitle = "";
+    private volatile boolean inIframeFollow;
+    private int iframeFollowsUsed;
 
     private volatile long activeSessionId;
     private volatile boolean running;
@@ -181,9 +326,10 @@ public final class PageVideoSniffer {
 
     private final Runnable timeoutRunnable = () -> completeActiveSession(true);
     private final Runnable settleRunnable = () -> completeActiveSession(false);
-    private final Runnable earlyStopRunnable = () -> completeActiveSession(false);
+    private final Runnable earlyStopRunnable = this::onStageQuiet;
     private final Runnable delayedProbe1 = this::triggerDomProbe;
     private final Runnable delayedProbe2 = this::triggerDomProbe;
+    private final Runnable delayedProbe3 = this::triggerDomProbe;
 
     public PageVideoSniffer(Context context) {
         this.appContext = context.getApplicationContext();
@@ -240,9 +386,13 @@ public final class PageVideoSniffer {
         final long sessionId = ++activeSessionId;
         running = true;
         settleScheduled = false;
+        inIframeFollow = false;
+        iframeFollowsUsed = 0;
         activeListener = listener;
         activeHits.clear();
         webViewHitUrls.clear();
+        candidateIframes.clear();
+        triedIframeUrls.clear();
         activePageUrl = url;
         activePageTitle = titleHint == null ? "" : titleHint.trim();
 
@@ -290,6 +440,7 @@ public final class PageVideoSniffer {
         activeSessionId++;
         running = false;
         settleScheduled = false;
+        inIframeFollow = false;
         activeListener = null;
         clearTimers();
         if (hiddenWebView != null) {
@@ -322,8 +473,9 @@ public final class PageVideoSniffer {
         applyRequestUserAgent(headers);
         clearTimers();
         mainHandler.postDelayed(timeoutRunnable, PAGE_TIMEOUT_MS);
-        mainHandler.postDelayed(delayedProbe1, 1_100L);
+        mainHandler.postDelayed(delayedProbe1, 1_000L);
         mainHandler.postDelayed(delayedProbe2, 2_400L);
+        mainHandler.postDelayed(delayedProbe3, 4_000L);
 
         if (sessionId != activeSessionId || !running) {
             return;
@@ -337,6 +489,93 @@ public final class PageVideoSniffer {
             }
         } catch (Exception e) {
             completeActiveSession(false);
+        }
+    }
+
+    /**
+     * Called when the current page finishes loading and remains quiet without any video hits.
+     * Before giving up, follows up to {@link #MAX_IFRAME_FOLLOWS} cross-origin player iframes.
+     */
+    private void onStageQuiet() {
+        if (!running) {
+            return;
+        }
+        if (!activeHits.isEmpty()) {
+            completeActiveSession(false);
+            return;
+        }
+        String nextIframe = pollNextCandidateIframe();
+        if (nextIframe != null && hiddenWebView != null) {
+            inIframeFollow = true;
+            iframeFollowsUsed++;
+            mainHandler.removeCallbacks(earlyStopRunnable);
+            mainHandler.removeCallbacks(delayedProbe1);
+            mainHandler.removeCallbacks(delayedProbe2);
+            mainHandler.removeCallbacks(delayedProbe3);
+            mainHandler.postDelayed(delayedProbe1, 900L);
+            mainHandler.postDelayed(delayedProbe2, 2_200L);
+            mainHandler.postDelayed(earlyStopRunnable, IFRAME_STOP_AFTER_LOAD_MS + 1_500L);
+            Map<String, String> iframeHeaders = new LinkedHashMap<>();
+            if (activePageUrl != null && !activePageUrl.isBlank()) {
+                iframeHeaders.put("Referer", activePageUrl);
+            }
+            try {
+                hiddenWebView.stopLoading();
+                hiddenWebView.loadUrl(nextIframe, iframeHeaders);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        completeActiveSession(false);
+    }
+
+    private String pollNextCandidateIframe() {
+        if (iframeFollowsUsed >= MAX_IFRAME_FOLLOWS) {
+            return null;
+        }
+        while (!candidateIframes.isEmpty()) {
+            String url = candidateIframes.remove(0);
+            if (url != null && !url.isBlank()
+                    && !url.equalsIgnoreCase(activePageUrl)
+                    && triedIframeUrls.add(url)) {
+                return url;
+            }
+        }
+        return null;
+    }
+
+    private void registerCandidateIframe(String iframeUrl, int width, int height) {
+        if (!running || iframeUrl == null || iframeUrl.isBlank()) {
+            return;
+        }
+        String lower = iframeUrl.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+            return;
+        }
+        if (iframeUrl.equalsIgnoreCase(activePageUrl) || triedIframeUrls.contains(iframeUrl)
+                || candidateIframes.contains(iframeUrl)) {
+            return;
+        }
+        for (String ignored : IGNORED_IFRAME_KEYWORDS) {
+            if (lower.contains(ignored)) {
+                return;
+            }
+        }
+        boolean hasPlayerHint = false;
+        for (String hint : PLAYER_IFRAME_HINTS) {
+            if (lower.contains(hint)) {
+                hasPlayerHint = true;
+                break;
+            }
+        }
+        boolean largeBox = width >= 220 && height >= 140;
+        if (!hasPlayerHint && !largeBox) {
+            return;
+        }
+        if (hasPlayerHint) {
+            candidateIframes.add(0, iframeUrl);
+        } else if (candidateIframes.size() < 4) {
+            candidateIframes.add(iframeUrl);
         }
     }
 
@@ -371,10 +610,10 @@ public final class PageVideoSniffer {
         }
         hiddenWebView = new WebView(appContext);
         // Compact offscreen viewport minimizes Chromium layout/raster overhead on the main thread.
-        int wSpec = View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY);
-        int hSpec = View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY);
+        int wSpec = View.MeasureSpec.makeMeasureSpec(390, View.MeasureSpec.EXACTLY);
+        int hSpec = View.MeasureSpec.makeMeasureSpec(844, View.MeasureSpec.EXACTLY);
         hiddenWebView.measure(wSpec, hSpec);
-        hiddenWebView.layout(0, 0, 360, 640);
+        hiddenWebView.layout(0, 0, 390, 844);
 
         WebSettings settings = hiddenWebView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -399,7 +638,7 @@ public final class PageVideoSniffer {
                 if (!running) {
                     return;
                 }
-                if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
+                if (!inIframeFollow && url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
                     activePageUrl = url;
                 }
                 try {
@@ -413,17 +652,20 @@ public final class PageVideoSniffer {
                 if (!running) {
                     return;
                 }
-                if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
+                if (!inIframeFollow && url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
                     activePageUrl = url;
                 }
-                String title = view.getTitle();
-                if (title != null && !title.isBlank() && activePageTitle.isBlank()) {
-                    activePageTitle = title;
+                if (!inIframeFollow) {
+                    String title = view.getTitle();
+                    if (title != null && !title.isBlank() && activePageTitle.isBlank()) {
+                        activePageTitle = title;
+                    }
                 }
                 triggerDomProbe();
                 mainHandler.removeCallbacks(earlyStopRunnable);
                 if (activeHits.isEmpty()) {
-                    mainHandler.postDelayed(earlyStopRunnable, EARLY_STOP_AFTER_LOAD_MS);
+                    mainHandler.postDelayed(earlyStopRunnable,
+                            inIframeFollow ? IFRAME_STOP_AFTER_LOAD_MS : EARLY_STOP_AFTER_LOAD_MS);
                 }
             }
 
@@ -446,7 +688,7 @@ public final class PageVideoSniffer {
                         }
                         return super.shouldInterceptRequest(view, request);
                     }
-                    // 2. Always block CSS, fonts, images, ads, trackers, and media segments
+                    // 2. Block heavy fonts, images, ads, trackers, and media segments
                     if (shouldBlockNonVideoResource(reqUri)) {
                         return emptyResponse();
                     }
@@ -532,6 +774,7 @@ public final class PageVideoSniffer {
         }
         running = false;
         settleScheduled = false;
+        inIframeFollow = false;
         clearTimers();
         if (hiddenWebView != null) {
             try {
@@ -557,6 +800,7 @@ public final class PageVideoSniffer {
         mainHandler.removeCallbacks(earlyStopRunnable);
         mainHandler.removeCallbacks(delayedProbe1);
         mainHandler.removeCallbacks(delayedProbe2);
+        mainHandler.removeCallbacks(delayedProbe3);
     }
 
     private final class HiddenSnifferBridge {
@@ -572,6 +816,19 @@ public final class PageVideoSniffer {
             if (candidate != null) {
                 mainHandler.post(() -> recordHit(sid, candidate, true, true));
             }
+        }
+
+        @JavascriptInterface
+        public void onIframeFound(String iframeUrl, int width, int height) {
+            final long sid = activeSessionId;
+            if (!running || inIframeFollow) {
+                return;
+            }
+            mainHandler.post(() -> {
+                if (sid == activeSessionId && running && !inIframeFollow) {
+                    registerCandidateIframe(iframeUrl, width, height);
+                }
+            });
         }
     }
 }

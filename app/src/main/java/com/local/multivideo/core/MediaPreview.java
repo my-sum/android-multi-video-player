@@ -1,6 +1,5 @@
 package com.local.multivideo.core;
 
-import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -20,11 +19,6 @@ import android.widget.TextView;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.datasource.DefaultDataSource;
-import androidx.media3.datasource.DefaultHttpDataSource;
-import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
-import androidx.media3.ui.PlayerView;
 
 import com.local.multivideo.R;
 import com.local.multivideo.cache.VideoCacheKey;
@@ -105,19 +99,35 @@ public final class MediaPreview {
     }
 
     public static void bind(ImageView image, TextView info, VideoSource source) {
+        bindThumbnail(image, null, info, source, true);
+    }
+
+    public static void bindThumbnail(ImageView image, TextView durationBadge, TextView info,
+                                     VideoSource source, boolean attachPreviewOnClick) {
         Context ctx = image.getContext();
         String file = source.uri.getLastPathSegment();
         String fallback = file == null || file.isBlank() ? source.formatBadge() : file;
         if (image.getTag() instanceof Binding old) old.dispose();
         image.setContentDescription(ctx.getString(R.string.preview_video, source.title));
-        image.setBackground(shape(ctx, VIDEO, 6, 0));
+        image.setBackground(shape(ctx, VIDEO, 8, 0));
         image.setClipToOutline(true);
         image.setScaleType(ImageView.ScaleType.CENTER);
         image.setImageDrawable(new ControlIcon(ctx, Symbol.PLAY, ON_VIDEO, 18));
-        image.setOnClickListener(v -> preview(ctx, source));
-        image.setOnLongClickListener(v -> { preview(ctx, source); return true; });
+        if (attachPreviewOnClick) {
+            image.setOnClickListener(v -> preview(ctx, source));
+            image.setOnLongClickListener(v -> { preview(ctx, source); return true; });
+        } else {
+            image.setOnClickListener(null);
+            image.setOnLongClickListener(null);
+            image.setClickable(false);
+            image.setLongClickable(false);
+        }
+        if (durationBadge != null) {
+            durationBadge.setText("");
+            durationBadge.setVisibility(View.GONE);
+        }
         if (info != null) info.setText(fallback);
-        Binding binding = new Binding(image, info, source);
+        Binding binding = new Binding(image, durationBadge, info, source);
         image.setTag(binding);
         image.addOnAttachStateChangeListener(binding);
         if (image.isAttachedToWindow()) binding.onViewAttachedToWindow(image);
@@ -182,14 +192,16 @@ public final class MediaPreview {
     private static final class Binding implements View.OnAttachStateChangeListener,
             ViewTreeObserver.OnPreDrawListener, Consumer<Cover> {
         private final ImageView image;
+        private final TextView durationBadge;
         private final TextView info;
         private final VideoSource source;
         private final Key key;
         private final Rect bounds = new Rect();
         private ViewTreeObserver observer;
 
-        Binding(ImageView image, TextView info, VideoSource source) {
+        Binding(ImageView image, TextView durationBadge, TextView info, VideoSource source) {
             this.image = image;
+            this.durationBadge = durationBadge;
             this.info = info;
             this.source = source;
             this.key = new Key(source);
@@ -231,6 +243,10 @@ public final class MediaPreview {
             if (cover.frame != null) {
                 image.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 image.setImageBitmap(cover.frame);
+            }
+            if (durationBadge != null && cover.duration > 0L) {
+                durationBadge.setText(DateUtils.formatElapsedTime(cover.duration / 1000L));
+                durationBadge.setVisibility(View.VISIBLE);
             }
             if (info != null && !cover.info.isEmpty()) info.setText(cover.info);
         }
@@ -972,30 +988,43 @@ public final class MediaPreview {
         load(c.getApplicationContext(), source, new Key(source), cover -> callback.accept(cover.frame, cover.duration));
     }
 
+    public static final class PreviewItem {
+        public final VideoSource source;
+        public final String sourceLabel;
+        public final String tagText;
+        public final boolean played;
+        public final boolean showStatusChip;
+        public final Object payload;
+
+        public PreviewItem(VideoSource source, String sourceLabel, String tagText,
+                           boolean played, boolean showStatusChip, Object payload) {
+            this.source = source;
+            this.sourceLabel = sourceLabel == null ? "" : sourceLabel;
+            this.tagText = tagText == null ? "" : tagText;
+            this.played = played;
+            this.showStatusChip = showStatusChip;
+            this.payload = payload;
+        }
+    }
+
+    public interface PreviewCallbacks {
+        void onPlayNow(PreviewItem item);
+        void onAddToPlaylist(PreviewItem item);
+        void onArchive(PreviewItem item);
+        void onOpenSourcePage(PreviewItem item);
+        boolean onDismiss(PreviewItem item);
+    }
+
     public static void preview(Context context, VideoSource source) {
-        Uri localUri = source.isNetwork()
-                ? VideoCacheStore.get(context).resolvePlayableUri(source)
-                : null;
-        var http = new DefaultHttpDataSource.Factory().setDefaultRequestProperties(source.headers);
-        var factory = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(context, http));
-        ExoPlayer player = new ExoPlayer.Builder(context).setMediaSourceFactory(factory).build();
-        PlayerView surface = new PlayerView(context);
-        surface.setMinimumHeight(dp(context, 192));
-        surface.setPlayer(player);
-        surface.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
-        player.setVolume(0f);
-        player.setMediaItem(localUri != null ? source.toLocalMediaItem(localUri) : source.toMediaItem());
-        AlertDialog dialog = new AlertDialog.Builder(context).setTitle(source.title)
-                .setView(surface).setNegativeButton(R.string.overlay_close, null).create();
-        Runnable close = dialog::dismiss;
-        dialog.setOnDismissListener(d -> {
-            surface.removeCallbacks(close);
-            surface.setPlayer(null);
-            player.release();
-        });
-        dialog.show();
-        player.prepare();
-        player.play();
-        surface.postDelayed(close, 12000);
+        if (context == null || source == null || source.uri == null) {
+            return;
+        }
+        PreviewItem single = new PreviewItem(source, source.hostSummary(), "", false, false, null);
+        CinemaPreviewDialog.show(context, List.of(single), 0, null);
+    }
+
+    public static void previewItems(Context context, List<PreviewItem> items,
+                                    int startIndex, PreviewCallbacks callbacks) {
+        CinemaPreviewDialog.show(context, items, startIndex, callbacks);
     }
 }

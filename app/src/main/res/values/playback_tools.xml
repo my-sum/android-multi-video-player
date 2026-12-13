@@ -9,4 +9,18 @@
     <string name="pt_solo_selected">只听窗格 %1$d，再次长按声音按钮可恢复</string>
     <string name="pt_solo_restored">各路声音已恢复</string>
     <string name="pt_volume_action">调节 %1$s 的音量，长按切换独听</string>
+    <string name="pt_transform">画面变换</string>
+    <string name="pt_transform_summary">画面变换 · %1$s</string>
+    <string name="pt_scale_mode">画面适配模式</string>
+    <string name="pt_scale_fit">适应</string>
+    <string name="pt_scale_zoom">裁切填满</string>
+    <string name="pt_scale_fill">拉伸</string>
+    <string name="pt_rotate_90">旋转 90°（当前 %1$d°）</string>
+    <string name="pt_mirror_on">水平镜像 · 已开启</string>
+    <string name="pt_mirror_off">水平镜像 · 已关闭</string>
+    <string name="pt_mirror_short">镜像</string>
+    <string name="pt_transform_reset">还原画面</string>
+    <string name="pt_transform_reset_done">已还原默认画面</string>
+    <string name="pt_transform_state_default">当前为默认画面</string>
+    <string name="pt_transform_state_active">当前变换：%1$s</string>
 </resources>

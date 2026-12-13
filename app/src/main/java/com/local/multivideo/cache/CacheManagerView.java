@@ -37,6 +37,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Full-screen Settings subpage dedicated to managing locally cached videos:
@@ -82,11 +86,22 @@ public final class CacheManagerView extends LinearLayout {
     private final TextView emptyView;
     private final BaseAdapter adapter;
 
+    private static final ExecutorService REFRESH_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "cache-mgr-refresh");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final int MAX_URL_KEY_CACHE_SIZE = 2048;
+
     private final List<VideoCacheEntry> allEntries = new ArrayList<>();
     private final List<VideoCacheEntry> visibleEntries = new ArrayList<>();
     private final Set<String> selectedKeys = new LinkedHashSet<>();
     private final Set<String> playlistKeys = new HashSet<>();
     private final Set<String> archiveKeys = new HashSet<>();
+    private final ConcurrentHashMap<String, String> urlKeyCache = new ConcurrentHashMap<>();
+    private final AtomicInteger refreshGen = new AtomicInteger(0);
+    private volatile boolean playlistKeysDirty = true;
+    private volatile boolean archiveKeysDirty = true;
 
     private boolean selectMode;
     private boolean bindingSwitch;
@@ -95,7 +110,14 @@ public final class CacheManagerView extends LinearLayout {
     private int safeRight;
 
     private final VideoCacheStore.Listener cacheListener = () -> post(this::refresh);
-    private final PlaylistStore.Listener playlistListener = () -> post(this::refresh);
+    private final PlaylistStore.Listener playlistListener = () -> {
+        playlistKeysDirty = true;
+        post(this::refresh);
+    };
+    private final CategoryArchiveStore.Listener archiveListener = () -> {
+        archiveKeysDirty = true;
+        post(this::refresh);
+    };
 
     public CacheManagerView(Context context, Callbacks callbacks) {
         super(context);
@@ -312,6 +334,9 @@ public final class CacheManagerView extends LinearLayout {
         super.onAttachedToWindow();
         cacheStore.addListener(cacheListener);
         playlistStore.addListener(playlistListener);
+        archiveStore.addListener(archiveListener);
+        playlistKeysDirty = true;
+        archiveKeysDirty = true;
         refresh();
     }
 
@@ -319,6 +344,8 @@ public final class CacheManagerView extends LinearLayout {
     protected void onDetachedFromWindow() {
         cacheStore.removeListener(cacheListener);
         playlistStore.removeListener(playlistListener);
+        archiveStore.removeListener(archiveListener);
+        refreshGen.incrementAndGet();
         super.onDetachedFromWindow();
     }
 
@@ -342,46 +369,103 @@ public final class CacheManagerView extends LinearLayout {
         autoCacheSwitch.setChecked(cacheStore.isAutoCacheEnabled());
         bindingSwitch = false;
 
-        VideoCacheStore.CacheSummary summary = cacheStore.getSummary();
-        statsText.setText(context.getString(
-                R.string.cache_stats_line,
-                summary.readyCount,
-                VideoCacheKey.formatBytes(summary.totalBytes),
-                summary.activeCount,
-                summary.waitingWifiCount,
-                summary.failedCount));
-        folderPathText.setText(context.getString(R.string.cache_folder_label, cacheStore.getCacheDirDisplayPath()));
+        int gen = refreshGen.incrementAndGet();
+        boolean needPlaylist = playlistKeysDirty;
+        boolean needArchive = archiveKeysDirty;
 
-        boolean hasActive = summary.activeCount > 0;
-        pauseResumeBtn.setText(hasActive ? R.string.cache_action_pause : R.string.cache_action_resume);
-        clearAllBtn.setVisibility(summary.totalCount > 0 ? VISIBLE : GONE);
-        selectModeBtn.setVisibility(summary.totalCount > 0 ? VISIBLE : GONE);
+        REFRESH_EXECUTOR.execute(() -> {
+            VideoCacheStore.CacheSummary summary = cacheStore.getSummary();
+            String cacheDirPath = cacheStore.getCacheDirDisplayPath();
+            List<VideoCacheEntry> entries = cacheStore.getAll();
 
-        playlistKeys.clear();
-        for (VideoSource s : playlistStore.getAll()) {
-            if (s != null && s.isNetwork()) {
-                playlistKeys.add(VideoCacheKey.keyFor(s));
+            Set<String> newPlaylistKeys = null;
+            if (needPlaylist) {
+                playlistKeysDirty = false;
+                newPlaylistKeys = new HashSet<>();
+                for (VideoSource s : playlistStore.getAll()) {
+                    if (s != null && s.isNetwork()) {
+                        String key = cachedKeyFor(s);
+                        if (!key.isEmpty()) {
+                            newPlaylistKeys.add(key);
+                        }
+                    }
+                }
             }
-        }
-        archiveKeys.clear();
-        for (var row : archiveStore.getAllVideos()) {
-            if (row != null && row.source != null && row.source.isNetwork()) {
-                archiveKeys.add(VideoCacheKey.keyFor(row.source));
-            }
-        }
 
-        allEntries.clear();
-        allEntries.addAll(cacheStore.getAll());
-        Set<String> validKeys = new HashSet<>();
-        for (VideoCacheEntry e : allEntries) {
-            validKeys.add(e.cacheKey);
+            Set<String> newArchiveKeys = null;
+            if (needArchive) {
+                archiveKeysDirty = false;
+                newArchiveKeys = new HashSet<>();
+                for (var row : archiveStore.getAllVideos()) {
+                    if (row != null && row.source != null && row.source.isNetwork()) {
+                        String key = cachedKeyFor(row.source);
+                        if (!key.isEmpty()) {
+                            newArchiveKeys.add(key);
+                        }
+                    }
+                }
+            }
+
+            final Set<String> finalPlaylistKeys = newPlaylistKeys;
+            final Set<String> finalArchiveKeys = newArchiveKeys;
+            post(() -> {
+                if (gen != refreshGen.get()) {
+                    return;
+                }
+                statsText.setText(context.getString(
+                        R.string.cache_stats_line,
+                        summary.readyCount,
+                        VideoCacheKey.formatBytes(summary.totalBytes),
+                        summary.activeCount,
+                        summary.waitingWifiCount,
+                        summary.failedCount));
+                folderPathText.setText(context.getString(R.string.cache_folder_label, cacheDirPath));
+
+                boolean hasActive = summary.activeCount > 0;
+                pauseResumeBtn.setText(hasActive ? R.string.cache_action_pause : R.string.cache_action_resume);
+                clearAllBtn.setVisibility(summary.totalCount > 0 ? VISIBLE : GONE);
+                selectModeBtn.setVisibility(summary.totalCount > 0 ? VISIBLE : GONE);
+
+                if (finalPlaylistKeys != null) {
+                    playlistKeys.clear();
+                    playlistKeys.addAll(finalPlaylistKeys);
+                }
+                if (finalArchiveKeys != null) {
+                    archiveKeys.clear();
+                    archiveKeys.addAll(finalArchiveKeys);
+                }
+
+                allEntries.clear();
+                allEntries.addAll(entries);
+                Set<String> validKeys = new HashSet<>();
+                for (VideoCacheEntry e : allEntries) {
+                    validKeys.add(e.cacheKey);
+                }
+                selectedKeys.retainAll(validKeys);
+                if (allEntries.isEmpty() && selectMode) {
+                    selectMode = false;
+                }
+                applyFilter();
+                updateSelectModeUi();
+            });
+        });
+    }
+
+    private String cachedKeyFor(VideoSource source) {
+        if (source == null || source.uri == null) {
+            return "";
         }
-        selectedKeys.retainAll(validKeys);
-        if (allEntries.isEmpty() && selectMode) {
-            selectMode = false;
+        String rawUri = source.uri.toString();
+        String cached = urlKeyCache.get(rawUri);
+        if (cached != null) {
+            return cached;
         }
-        applyFilter();
-        updateSelectModeUi();
+        String computed = VideoCacheKey.keyFor(source);
+        if (urlKeyCache.size() >= MAX_URL_KEY_CACHE_SIZE) {
+            urlKeyCache.clear();
+        }
+        urlKeyCache.put(rawUri, computed);
+        return computed;
     }
 
     private void applyFilter() {

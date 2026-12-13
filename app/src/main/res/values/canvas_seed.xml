@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="canvas_seed_generate">生成种子</string>
+    <string name="canvas_seed_import">导入种子</string>
+    <string name="canvas_seed_selected">已选 %1$d / %2$d 个网络视频</string>
+    <string name="canvas_seed_clear">取消全选</string>
+    <string name="canvas_seed_none">没有可分享的网络视频</string>
+    <string name="canvas_seed_local">本地文件无法跨设备分享</string>
+    <string name="canvas_seed_url_invalid">此链接无法分享</string>
+    <string name="canvas_seed_state">附带播放状态</string>
+    <string name="canvas_seed_state_tip">含静音、音量、进度、倍速、A–B 循环和所选窗口间的联动。导入后暂停。</string>
+    <string name="canvas_seed_lite">仅分享来源页（更短、防过期）</string>
+    <string name="canvas_seed_lite_tip">不写入长视频直链，导入后由本应用自动从来源页重新嗅探；无来源页的视频仍保留直链。</string>
+    <string name="canvas_seed_privacy">种子包含视频和布局，不含视频文件。已省略封面图与默认设备标识，并过滤 Cookie 和授权请求头。请只发给可信的人。</string>
+    <string name="canvas_seed_encode_error">生成失败，请检查视频地址或减少选择数量后重试。</string>
+    <string name="canvas_seed_ready">种子已生成</string>
+    <string name="canvas_seed_summary">%1$d 个视频 · %2$d 个字符</string>
+    <string name="canvas_seed_copy">复制种子</string>
+    <string name="canvas_seed_copied">种子已复制</string>
+    <string name="canvas_seed_share">系统分享</string>
+    <string name="canvas_seed_share_error">无法打开分享菜单，请复制种子。</string>
+    <string name="canvas_seed_copy_error">复制失败，请尝试系统分享。</string>
+    <string name="canvas_seed_paste">在这里粘贴 M: 开头的完整种子</string>
+    <string name="canvas_seed_paste_action">粘贴</string>
+    <string name="canvas_seed_no_clip">剪贴板中没有可粘贴的文本。</string>
+    <string name="canvas_seed_preview">预览种子</string>
+    <string name="canvas_seed_invalid">种子无效、过长或版本不支持，请检查是否完整。</string>
+    <string name="canvas_seed_unsupported">种子包含当前播放器不支持的视频格式。</string>
+    <string name="canvas_seed_confirm">确认导入 %1$d 个视频</string>
+    <string name="canvas_seed_includes_state">包含布局和播放状态，导入后暂停。</string>
+    <string name="canvas_seed_layout_only">包含画布布局，导入后从开头暂停。</string>
+    <string name="canvas_seed_hosts">视频 %1$s　来源页 %2$s</string>
+    <string name="canvas_seed_page_only_host">来源页 %1$s · 导入后自动嗅探</string>
+    <string name="canvas_seed_page_only_hint">包含来源页精简项，导入后将联网自动重新嗅探视频地址。</string>
+    <string name="canvas_seed_resolving">正在从来源页解析视频…</string>
+    <string name="canvas_seed_resolving_deep">正在深度嗅探来源页视频…</string>
+    <string name="canvas_seed_resolve_failed">来源页解析失败，可重试或打开原网页</string>
+    <string name="canvas_seed_trust">请只导入可信种子。确认后会联网加载，失效时尝试从来源页刷新。新视频会加入待播，沿用自动缓存设置。</string>
+    <string name="canvas_seed_replace">替换当前画布</string>
+    <string name="canvas_seed_replace_hint">将关闭现有的 %1$d 个窗口，保留待播列表。</string>
+    <string name="canvas_seed_append">追加到当前画布</string>
+    <string name="canvas_seed_append_hint">新窗口按原位置叠放，可能遮挡已有画面。</string>
+    <string name="canvas_seed_group_hint">画布已有联动组，将保留原组，跳过种子中的联动设置。</string>
+    <string name="canvas_seed_full">追加后超过 %1$d 路上限，无法追加。</string>
+    <string name="canvas_seed_limit">确认后同屏路数将从 %1$d 调整为 %2$d。</string>
+    <string name="canvas_seed_changed">画布已变化，请重新确认导入方式。</string>
+</resources>

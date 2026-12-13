@@ -1,5 +1,7 @@
 package com.local.multivideo.archive;
 
+import com.local.multivideo.core.VideoSource;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -9,7 +11,7 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * User-defined permanent archive category with partial-title keyword matching rules.
+ * User-defined permanent archive category with partial-title keyword and compound rule matching.
  */
 public final class VideoCategory {
     public final String id;
@@ -48,48 +50,75 @@ public final class VideoCategory {
     }
 
     /**
-     * Returns the first keyword partially contained (case-insensitive substring) in {@code title},
+     * Returns the first keyword/rule matching {@code title},
      * or {@code null} if auto-archiving is disabled or nothing matches.
      */
     public String findMatchingKeyword(String title) {
         return autoArchiveEnabled ? matchTitle(title) : null;
     }
 
-    /** An explicit scan uses the current keywords even for a manual-only category. */
+    /**
+     * Returns the first keyword/rule matching {@code source} (using title, media URL, page URL),
+     * or {@code null} if auto-archiving is disabled or nothing matches.
+     */
+    public String findMatchingKeyword(VideoSource source) {
+        return findMatchingKeyword(source, -1L);
+    }
+
+    /**
+     * Returns the first keyword/rule matching {@code source} with optional known duration metadata,
+     * or {@code null} if auto-archiving is disabled or nothing matches.
+     */
+    public String findMatchingKeyword(VideoSource source, long durationMs) {
+        return autoArchiveEnabled ? matchSource(source, durationMs) : null;
+    }
+
+    /** An explicit scan uses the current keywords/rules even for a manual-only category. */
     public String matchTitle(String title) {
         if (title == null || title.isBlank()) {
             return null;
         }
-        String lowerTitle = title.toLowerCase(Locale.ROOT);
-        for (String kw : effectiveKeywords()) {
-            if (kw == null || kw.isBlank()) {
-                continue;
-            }
-            if (lowerTitle.contains(kw.toLowerCase(Locale.ROOT))) {
-                return kw;
-            }
+        return RuleMatcher.findFirstMatch(effectiveKeywords(), RuleMatcher.Candidate.ofTitle(title));
+    }
+
+    public String matchSource(VideoSource source) {
+        return matchSource(source, -1L);
+    }
+
+    public String matchSource(VideoSource source, long durationMs) {
+        if (source == null) {
+            return null;
         }
-        return null;
+        String mediaUrl = source.uri == null ? "" : source.uri.toString();
+        return matchContext(source.title, mediaUrl, source.pageUrl, durationMs);
+    }
+
+    public String matchContext(String title, String mediaUrl, String pageUrl, long durationMs) {
+        RuleMatcher.Candidate candidate = RuleMatcher.Candidate.of(title, mediaUrl, pageUrl, durationMs);
+        if (!candidate.hasAnyContent()) {
+            return null;
+        }
+        return RuleMatcher.findFirstMatch(effectiveKeywords(), candidate);
+    }
+
+    public boolean matches(String title) {
+        return matchTitle(title) != null;
+    }
+
+    public boolean matches(VideoSource source) {
+        return matchSource(source, -1L) != null;
+    }
+
+    public boolean matches(VideoSource source, long durationMs) {
+        return matchSource(source, durationMs) != null;
+    }
+
+    public boolean matches(String title, String mediaUrl, String pageUrl, long durationMs) {
+        return matchContext(title, mediaUrl, pageUrl, durationMs) != null;
     }
 
     public static List<String> parseKeywords(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Collections.emptyList();
-        }
-        String[] parts = raw.split("[,，;；、\\r\\n\\t]+|\\s+");
-        List<String> result = new ArrayList<>();
-        Set<String> seenLower = new LinkedHashSet<>();
-        for (String part : parts) {
-            String clean = part.trim();
-            if (clean.isEmpty()) {
-                continue;
-            }
-            String lower = clean.toLowerCase(Locale.ROOT);
-            if (seenLower.add(lower)) {
-                result.add(clean);
-            }
-        }
-        return Collections.unmodifiableList(result);
+        return RuleMatcher.parseRules(raw);
     }
 
     public static String formatKeywords(List<String> keywords) {

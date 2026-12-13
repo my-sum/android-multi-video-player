@@ -55,8 +55,20 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         }
     }
 
+    public static final class FrontierCandidate {
+        public final ExtractedLink link;
+        public final int depth;
+        public final double score;
+
+        public FrontierCandidate(ExtractedLink link, int depth, double score) {
+            this.link = link;
+            this.depth = depth;
+            this.score = score;
+        }
+    }
+
     private static final String DB_NAME = "discovery.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
 
     private static final String TABLE_ITEMS = "discovered_items";
     private static final String TABLE_SEEN = "seen_registry";
@@ -106,6 +118,12 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_ITEMS + " ("
                 + "id TEXT PRIMARY KEY, "
@@ -121,6 +139,12 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                 + "updated_at INTEGER NOT NULL)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_disc_items_status_time ON " + TABLE_ITEMS
                 + " (status, discovered_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_disc_items_seed_status_time ON " + TABLE_ITEMS
+                + " (seed_id, status, discovered_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_disc_items_page_key ON " + TABLE_ITEMS
+                + " (page_url_key)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_disc_items_media_key ON " + TABLE_ITEMS
+                + " (media_key)");
 
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_SEEN + " ("
                 + "dedupe_key TEXT PRIMARY KEY, "
@@ -143,6 +167,8 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                 + "updated_at INTEGER NOT NULL)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_frontier_pick ON " + TABLE_FRONTIER
                 + " (seed_id, state, score DESC, depth ASC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_frontier_seed_state_visit ON " + TABLE_FRONTIER
+                + " (seed_id, state, last_visited_at)");
     }
 
     @Override
@@ -159,6 +185,16 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
     }
 
     // ---- Auto-discovered playlist operations ----
+
+    public static final class SeedVideoStats {
+        public final int totalCount;
+        public final int unwatchedCount;
+
+        public SeedVideoStats(int totalCount, int unwatchedCount) {
+            this.totalCount = totalCount;
+            this.unwatchedCount = unwatchedCount;
+        }
+    }
 
     public synchronized List<DiscoveredVideo> getActiveItems() {
         List<DiscoveredVideo> list = new ArrayList<>();
@@ -180,6 +216,46 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         }
         if (DiscoveryFilters.enabled(appContext)) list.removeIf(new DiscoveryFilters(appContext)::blocks);
         return list;
+    }
+
+    public synchronized List<DiscoveredVideo> getActiveItemsBySeed(String seedId) {
+        String normalized = seedId == null ? "" : seedId.trim();
+        List<DiscoveredVideo> list = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        String orderBy = "CASE status WHEN 'UNWATCHED' THEN 0 ELSE 1 END ASC, discovered_at DESC";
+        try (Cursor c = db.query(
+                TABLE_ITEMS,
+                new String[]{"id", "seed_id", "source_json", "category_context", "match_reason",
+                        "score", "status", "discovered_at", "updated_at"},
+                "seed_id = ? AND status IN (?, ?)",
+                new String[]{normalized, DiscoveredVideo.Status.UNWATCHED.name(), DiscoveredVideo.Status.PLAYED.name()},
+                null, null, orderBy)) {
+            while (c.moveToNext()) {
+                DiscoveredVideo item = fromCursor(c);
+                if (item != null) {
+                    list.add(item);
+                }
+            }
+        }
+        if (DiscoveryFilters.enabled(appContext)) list.removeIf(new DiscoveryFilters(appContext)::blocks);
+        return list;
+    }
+
+    public synchronized java.util.Map<String, SeedVideoStats> getActiveStatsBySeed() {
+        java.util.Map<String, int[]> counters = new java.util.HashMap<>();
+        for (DiscoveredVideo item : getActiveItems()) {
+            String key = item.seedId == null ? "" : item.seedId.trim();
+            int[] pair = counters.computeIfAbsent(key, k -> new int[2]);
+            pair[0]++;
+            if (item.status == DiscoveredVideo.Status.UNWATCHED) {
+                pair[1]++;
+            }
+        }
+        java.util.Map<String, SeedVideoStats> stats = new java.util.HashMap<>();
+        for (java.util.Map.Entry<String, int[]> e : counters.entrySet()) {
+            stats.put(e.getKey(), new SeedVideoStats(e.getValue()[0], e.getValue()[1]));
+        }
+        return stats;
     }
 
     public synchronized int getUnwatchedCount() {
@@ -497,11 +573,12 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         long now = System.currentTimeMillis();
         String urlKey = frontierKeyOf(seed.id, seed.startUrl);
         SQLiteDatabase db = getWritableDatabase();
-        // Retry only at the boundary of a new round. Never spin on one unreachable URL.
+        // Retry failed entries at round boundaries (immediately on manual trigger, after 60s on auto refill).
+        long failedRetryCutoff = revisitCooldownMs == 0L ? now : (now - 60_000L);
         ContentValues retry = new ContentValues();
         retry.put("state", STATE_PENDING);
         db.update(TABLE_FRONTIER, retry, "seed_id = ? AND state = ? AND last_visited_at <= ?",
-                new String[]{seed.id, STATE_FAILED, String.valueOf(now - 60_000L)});
+                new String[]{seed.id, STATE_FAILED, String.valueOf(failedRetryCutoff)});
         try (Cursor c = db.query(
                 TABLE_FRONTIER,
                 new String[]{"state", "last_visited_at"},
@@ -540,16 +617,65 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         if (seedId == null || seedId.isBlank() || link == null || link.url.isBlank()) {
             return false;
         }
-        if (link.kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE && isPageSeen(link.url)) {
-            return false;
-        }
-        String urlKey = frontierKeyOf(seedId, link.url);
+        String trimmedSeed = seedId.trim();
         long now = System.currentTimeMillis();
         SQLiteDatabase db = getWritableDatabase();
+        boolean inserted = enqueueFrontierCandidateLocked(
+                db, trimmedSeed, link, depth, score, categoryRevisitCooldownMs, now);
+        if (inserted) {
+            trimFrontierIfNeeded(db, trimmedSeed);
+        }
+        return inserted;
+    }
+
+    /**
+     * Enqueues a batch of frontier candidates for one seed inside a single SQLite transaction
+     * and trims the seed's frontier queue at most once per batch.
+     */
+    public synchronized int enqueueFrontier(String seedId, List<FrontierCandidate> candidates,
+                                            long categoryRevisitCooldownMs) {
+        if (seedId == null || seedId.isBlank() || candidates == null || candidates.isEmpty()) {
+            return 0;
+        }
+        String trimmedSeed = seedId.trim();
+        long now = System.currentTimeMillis();
+        int insertedCount = 0;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (FrontierCandidate candidate : candidates) {
+                if (candidate == null || candidate.link == null || candidate.link.url.isBlank()) {
+                    continue;
+                }
+                if (enqueueFrontierCandidateLocked(db, trimmedSeed, candidate.link, candidate.depth,
+                        candidate.score, categoryRevisitCooldownMs, now)) {
+                    insertedCount++;
+                }
+            }
+            if (insertedCount > 0) {
+                trimFrontierIfNeeded(db, trimmedSeed);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return insertedCount;
+    }
+
+    private boolean enqueueFrontierCandidateLocked(SQLiteDatabase db, String trimmedSeed,
+                                                   ExtractedLink link, int depth, double score,
+                                                   long categoryRevisitCooldownMs, long now) {
+        if (link.kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE) {
+            String pageKey = pageKeyOf(link.url);
+            if (!pageKey.isEmpty() && hasSeenKey(db, pageKey)) {
+                return false;
+            }
+        }
+        String urlKey = frontierKeyOf(trimmedSeed, link.url);
 
         try (Cursor c = db.query(
                 TABLE_FRONTIER,
-                new String[]{"state", "last_visited_at", "score", "depth"},
+                new String[]{"state", "last_visited_at", "score", "depth", "link_kind", "anchor_text"},
                 "url_key = ?",
                 new String[]{urlKey},
                 null, null, null, "1")) {
@@ -558,21 +684,37 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
                 long lastVisited = c.getLong(1);
                 double existingScore = c.getDouble(2);
                 int existingDepth = c.getInt(3);
+                ExtractedLink.LinkKind existingKind = parseLinkKind(c.getString(4));
+                String existingAnchor = c.getString(5);
+
+                boolean upgradedToVideo = link.kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE
+                        && existingKind != ExtractedLink.LinkKind.VIDEO_CANDIDATE;
 
                 if (STATE_PENDING.equals(state)) {
-                    if (score > existingScore || depth < existingDepth) {
+                    if (score > existingScore || depth < existingDepth || upgradedToVideo) {
                         ContentValues update = new ContentValues();
                         update.put("score", Math.max(score, existingScore));
                         update.put("depth", Math.min(depth, existingDepth));
+                        if (upgradedToVideo) {
+                            update.put("link_kind", link.kind.name());
+                        }
+                        if (link.anchorText.length() > (existingAnchor == null ? 0 : existingAnchor.length())) {
+                            update.put("anchor_text", link.anchorText);
+                        }
                         update.put("updated_at", now);
                         db.update(TABLE_FRONTIER, update, "url_key = ?", new String[]{urlKey});
                     }
                     return false;
                 }
-                if (link.kind != ExtractedLink.LinkKind.CATEGORY) {
+                // Allow a page previously visited only as UNKNOWN/CATEGORY (without being sniffed)
+                // to re-enter once promoted to VIDEO_CANDIDATE (e.g. by URL clustering).
+                String pageKey = pageKeyOf(link.url);
+                boolean pageSeen = !pageKey.isEmpty() && hasSeenKey(db, pageKey);
+                if (upgradedToVideo && !pageSeen) {
+                    // Fall through to replace entry as PENDING VIDEO_CANDIDATE
+                } else if (link.kind != ExtractedLink.LinkKind.CATEGORY) {
                     return false;
-                }
-                if (now - lastVisited < categoryRevisitCooldownMs) {
+                } else if (now - lastVisited < categoryRevisitCooldownMs) {
                     return false;
                 }
             }
@@ -580,7 +722,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
 
         ContentValues values = new ContentValues();
         values.put("url_key", urlKey);
-        values.put("seed_id", seedId.trim());
+        values.put("seed_id", trimmedSeed);
         values.put("url", link.url);
         values.put("depth", depth);
         values.put("link_kind", link.kind.name());
@@ -591,7 +733,6 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         values.put("last_visited_at", 0L);
         values.put("updated_at", now);
         db.insertWithOnConflict(TABLE_FRONTIER, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        trimFrontierIfNeeded(db, seedId.trim());
         return true;
     }
 

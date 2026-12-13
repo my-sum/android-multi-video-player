@@ -19,7 +19,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
 
@@ -35,7 +38,7 @@ public final class VideoCacheStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "video_cache.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE = "cached_videos";
     private static final String PREFS_NAME = "video_cache_prefs";
     private static final String KEY_AUTO_CACHE = "auto_cache_enabled";
@@ -100,9 +103,15 @@ public final class VideoCacheStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("""
-                CREATE TABLE cached_videos (
+                CREATE TABLE IF NOT EXISTS cached_videos (
                     cache_key TEXT PRIMARY KEY,
                     source_id TEXT NOT NULL,
                     remote_uri TEXT NOT NULL,
@@ -123,13 +132,15 @@ public final class VideoCacheStore extends SQLiteOpenHelper {
                     source_json TEXT
                 )
                 """);
-        db.execSQL("CREATE INDEX idx_cached_status ON cached_videos(status)");
-        db.execSQL("CREATE INDEX idx_cached_updated ON cached_videos(updated_at)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cached_status ON cached_videos(status)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cached_updated ON cached_videos(updated_at)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cached_source_id ON cached_videos(source_id)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cached_status_created ON cached_videos(status, created_at ASC)");
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // v1 initial schema
+        onCreate(db);
     }
 
     public File getCacheDir() {
@@ -237,6 +248,42 @@ public final class VideoCacheStore extends SQLiteOpenHelper {
         return Collections.unmodifiableList(result);
     }
 
+    /** Batch snapshot of all cache entries keyed by {@code cacheKey} to avoid N+1 list lookups. */
+    public synchronized Map<String, VideoCacheEntry> getAllEntriesByKey() {
+        Map<String, VideoCacheEntry> result = new HashMap<>();
+        try (Cursor c = getReadableDatabase().query(
+                TABLE, null, null, null, null, null, null)) {
+            while (c.moveToNext()) {
+                VideoCacheEntry entry = readEntry(c);
+                result.put(entry.cacheKey, entry);
+            }
+        }
+        return Collections.unmodifiableMap(result);
+    }
+
+    /** Batch snapshot of all ready-on-disk cache keys to avoid N+1 SQLite queries during filtering. */
+    public synchronized Set<String> getReadyCacheKeys() {
+        Set<String> keys = new HashSet<>();
+        try (Cursor c = getReadableDatabase().query(
+                TABLE,
+                new String[]{"cache_key", "local_path"},
+                "status = ?",
+                new String[]{VideoCacheEntry.Status.READY.name()},
+                null, null, null)) {
+            while (c.moveToNext()) {
+                String key = c.getString(0);
+                String path = c.getString(1);
+                if (key != null && !key.isBlank() && path != null && !path.isBlank()) {
+                    File f = new File(path);
+                    if (f.exists() && f.isFile() && f.length() > 0L) {
+                        keys.add(key);
+                    }
+                }
+            }
+        }
+        return Collections.unmodifiableSet(keys);
+    }
+
     public synchronized List<VideoCacheEntry> getByStatus(VideoCacheEntry.Status status) {
         if (status == null) {
             return Collections.emptyList();
@@ -332,6 +379,31 @@ public final class VideoCacheStore extends SQLiteOpenHelper {
         cv.put("error_message", "");
         getWritableDatabase().update(TABLE, cv, "cache_key = ?", new String[]{cacheKey});
         notifyListenersThrottled();
+    }
+
+    /**
+     * Flushes progress/byte counters immediately on pause, cancel, or failure without clobbering status.
+     */
+    public synchronized void updateProgressSnapshot(
+            String cacheKey,
+            String localPath,
+            boolean isDirectory,
+            int progress,
+            long bytesDownloaded,
+            long totalBytes) {
+        if (cacheKey == null || cacheKey.isBlank()) {
+            return;
+        }
+        ContentValues cv = new ContentValues();
+        if (localPath != null) {
+            cv.put("local_path", localPath);
+            cv.put("is_directory", isDirectory ? 1 : 0);
+        }
+        cv.put("progress", Math.max(0, Math.min(100, progress)));
+        cv.put("bytes_downloaded", Math.max(0L, bytesDownloaded));
+        cv.put("total_bytes", totalBytes);
+        cv.put("updated_at", System.currentTimeMillis());
+        getWritableDatabase().update(TABLE, cv, "cache_key = ?", new String[]{cacheKey});
     }
 
     public synchronized void markReady(

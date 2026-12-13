@@ -1,5 +1,8 @@
 package com.local.multivideo.discovery;
 
+import com.local.multivideo.archive.RuleMatcher;
+import com.local.multivideo.core.VideoSource;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -23,26 +26,32 @@ public final class InterestMatcher {
         public final boolean blocked;
         public final boolean shouldFollow;
         public final boolean shouldSniffVideo;
+        public final boolean explicitMatched;
         public final double score;
         public final String reason;
 
         public ScoreResult(boolean blocked, boolean shouldFollow, boolean shouldSniffVideo,
                            double score, String reason) {
+            this(blocked, shouldFollow, shouldSniffVideo, false, score, reason);
+        }
+
+        public ScoreResult(boolean blocked, boolean shouldFollow, boolean shouldSniffVideo,
+                           boolean explicitMatched, double score, String reason) {
             this.blocked = blocked;
             this.shouldFollow = shouldFollow;
             this.shouldSniffVideo = shouldSniffVideo;
+            this.explicitMatched = explicitMatched;
             this.score = score;
             this.reason = reason == null ? "" : reason;
         }
     }
 
-    private static final double EXPLICIT_ANCHOR_SCORE = 5.0;
-    private static final double EXPLICIT_CONTEXT_SCORE = 3.0;
-    private static final double EXPLICIT_URL_SCORE = 2.0;
+    private static final double EXPLICIT_ANCHOR_SCORE = 6.0;
+    private static final double EXPLICIT_CONTEXT_SCORE = 3.5;
+    private static final double EXPLICIT_URL_SCORE = 2.5;
     private static final double IMPLICIT_MIN_CAP = -4.0;
     private static final double IMPLICIT_MAX_CAP = 4.5;
     private static final double FOLLOW_MIN_SCORE = -1.5;
-    private static final double VIDEO_SNIFF_STRICT_THRESHOLD = 2.5;
     private static final double VIDEO_SNIFF_OPEN_THRESHOLD = -1.0;
 
     private static final Pattern ASCII_TOKEN_PATTERN = Pattern.compile("[a-z0-9]{2,24}");
@@ -72,6 +81,16 @@ public final class InterestMatcher {
      */
     public static ScoreResult scoreLink(DiscoverySeed seed, ExtractedLink link,
                                         Map<String, Double> learnedWeights) {
+        return scoreLink(seed, link, -1L, learnedWeights);
+    }
+
+    /**
+     * Scores an extracted link with optional known duration metadata, supporting compound rules
+     * ({@code +}, {@code -}, {@code /regex/i}, {@code site:}, {@code dur>=}/{@code min<=}) in
+     * both {@link DiscoverySeed#preferKeywords} and {@link DiscoverySeed#blockKeywords}.
+     */
+    public static ScoreResult scoreLink(DiscoverySeed seed, ExtractedLink link, long durationMs,
+                                        Map<String, Double> learnedWeights) {
         if (seed == null || link == null || link.url.isBlank()) {
             return new ScoreResult(true, false, false, Double.NEGATIVE_INFINITY, "无效链接");
         }
@@ -79,14 +98,26 @@ public final class InterestMatcher {
         String lowerContext = safeLower(link.contextText);
         String lowerUrl = safeLower(link.url);
 
-        String blockedKeyword = findFirstMatch(seed.blockKeywords, lowerAnchor, lowerContext, lowerUrl);
+        RuleMatcher.Candidate fullCandidate = RuleMatcher.Candidate.ofDiscovery(
+                link.anchorText, link.contextText, link.url, durationMs, true);
+        String blockedKeyword = findFirstMatch(seed.blockKeywords, fullCandidate);
         if (blockedKeyword != null) {
             return new ScoreResult(true, false, false, Double.NEGATIVE_INFINITY,
                     "命中屏蔽词: " + blockedKeyword);
         }
 
+        // Pure-exclusion rules placed inside preferKeywords (e.g. "纪录片, -预告") act as hard exclusions.
+        for (String rule : seed.preferKeywords) {
+            if (RuleMatcher.isPureExclusionRule(rule)
+                    && !RuleMatcher.matchesSingleRule(rule, fullCandidate)) {
+                return new ScoreResult(true, false, false, Double.NEGATIVE_INFINITY,
+                        "命中排除规则: " + rule);
+            }
+        }
+
         ExplicitMatch explicit = evaluateExplicitPreferences(
-                seed.preferKeywords, lowerAnchor, lowerContext, lowerUrl);
+                seed.preferKeywords, link.anchorText, link.contextText, link.url,
+                lowerAnchor, lowerContext, lowerUrl, durationMs);
         ImplicitMatch implicit = evaluateImplicitWeights(
                 lowerAnchor + " " + lowerContext, learnedWeights);
 
@@ -111,16 +142,13 @@ public final class InterestMatcher {
         // Category/navigation links use a relaxed threshold so generic hubs ("热门/最新") remain explorable.
         boolean shouldFollow = totalScore >= FOLLOW_MIN_SCORE;
 
-        // Video detail sniffing uses a stricter threshold when the user entered explicit preferences.
-        boolean shouldSniffVideo;
-        if (hasExplicitPrefs) {
-            shouldSniffVideo = explicit.matchedCount > 0 || implicit.score >= VIDEO_SNIFF_STRICT_THRESHOLD;
-        } else {
-            shouldSniffVideo = totalScore >= VIDEO_SNIFF_OPEN_THRESHOLD;
-        }
+        // Preference keywords strongly prioritize matching candidates without starving a site to
+        // zero output when list-page thumbnails omit full titles or use different wording.
+        boolean shouldSniffVideo = totalScore >= VIDEO_SNIFF_OPEN_THRESHOLD;
 
         String reason = buildReason(explicit, implicit, link.kind, hasExplicitPrefs);
-        return new ScoreResult(false, shouldFollow, shouldSniffVideo, totalScore, reason);
+        return new ScoreResult(false, shouldFollow, shouldSniffVideo,
+                explicit.matchedCount > 0, totalScore, reason);
     }
 
     /**
@@ -129,9 +157,33 @@ public final class InterestMatcher {
      */
     public static ScoreResult scoreVideoPage(DiscoverySeed seed, String pageUrl, String pageTitle,
                                              String extraContext, Map<String, Double> learnedWeights) {
+        return scoreVideoPage(seed, pageUrl, pageTitle, extraContext, -1L, learnedWeights);
+    }
+
+    public static ScoreResult scoreVideoPage(DiscoverySeed seed, String pageUrl, String pageTitle,
+                                             String extraContext, long durationMs,
+                                             Map<String, Double> learnedWeights) {
         ExtractedLink synthetic = new ExtractedLink(
                 pageUrl, pageTitle, extraContext, true, false, ExtractedLink.LinkKind.VIDEO_CANDIDATE);
-        return scoreLink(seed, synthetic, learnedWeights);
+        return scoreLink(seed, synthetic, durationMs, learnedWeights);
+    }
+
+    /**
+     * Evaluates a {@link VideoSource} (with known duration if available) for live sorting or preview.
+     */
+    public static ScoreResult scoreVideoSource(DiscoverySeed seed, VideoSource source,
+                                               String extraContext, long durationMs,
+                                               Map<String, Double> learnedWeights) {
+        if (seed == null || source == null) {
+            return new ScoreResult(false, false, false, 0.0, "");
+        }
+        String url = (source.pageUrl != null && !source.pageUrl.isBlank())
+                ? source.pageUrl
+                : (source.uri == null ? "" : source.uri.toString());
+        if (url.isBlank()) {
+            url = "https://local.invalid/";
+        }
+        return scoreVideoPage(seed, url, source.title, extraContext, durationMs, learnedWeights);
     }
 
     /**
@@ -201,24 +253,50 @@ public final class InterestMatcher {
     }
 
     private static ExplicitMatch evaluateExplicitPreferences(List<String> preferKeywords,
+                                                             String anchorText,
+                                                             String contextText,
+                                                             String url,
                                                              String lowerAnchor,
                                                              String lowerContext,
-                                                             String lowerUrl) {
+                                                             String lowerUrl,
+                                                             long durationMs) {
         if (preferKeywords == null || preferKeywords.isEmpty()) {
             return new ExplicitMatch(0.0, 0, null);
         }
         double score = 0.0;
         int matchedCount = 0;
         String topKeyword = null;
+        RuleMatcher.Candidate anchorOnly = null;
+        RuleMatcher.Candidate anchorAndContext = null;
+        RuleMatcher.Candidate allFields = null;
+
         for (String keyword : preferKeywords) {
-            String lowerKw = keyword.toLowerCase(Locale.ROOT);
+            if (keyword == null || keyword.isBlank() || RuleMatcher.isPureExclusionRule(keyword)) {
+                continue;
+            }
             double kwScore = 0.0;
-            if (lowerAnchor.contains(lowerKw)) {
-                kwScore = EXPLICIT_ANCHOR_SCORE;
-            } else if (lowerContext.contains(lowerKw)) {
-                kwScore = EXPLICIT_CONTEXT_SCORE;
-            } else if (lowerUrl.contains(lowerKw)) {
-                kwScore = EXPLICIT_URL_SCORE;
+            if (!RuleMatcher.containsCompoundSyntax(keyword)) {
+                String lowerKw = keyword.toLowerCase(Locale.ROOT);
+                if (lowerAnchor.contains(lowerKw)) {
+                    kwScore = EXPLICIT_ANCHOR_SCORE;
+                } else if (lowerContext.contains(lowerKw)) {
+                    kwScore = EXPLICIT_CONTEXT_SCORE;
+                } else if (lowerUrl.contains(lowerKw)) {
+                    kwScore = EXPLICIT_URL_SCORE;
+                }
+            } else {
+                if (anchorOnly == null) {
+                    anchorOnly = RuleMatcher.Candidate.ofDiscovery(anchorText, "", url, durationMs, false);
+                    anchorAndContext = RuleMatcher.Candidate.ofDiscovery(anchorText, contextText, url, durationMs, false);
+                    allFields = RuleMatcher.Candidate.ofDiscovery(anchorText, contextText, url, durationMs, true);
+                }
+                if (RuleMatcher.matchesSingleRule(keyword, anchorOnly)) {
+                    kwScore = EXPLICIT_ANCHOR_SCORE;
+                } else if (RuleMatcher.matchesSingleRule(keyword, anchorAndContext)) {
+                    kwScore = EXPLICIT_CONTEXT_SCORE;
+                } else if (RuleMatcher.matchesSingleRule(keyword, allFields)) {
+                    kwScore = EXPLICIT_URL_SCORE;
+                }
             }
             if (kwScore > 0.0) {
                 score += kwScore;
@@ -257,14 +335,15 @@ public final class InterestMatcher {
         return new ImplicitMatch(capped, topTerm);
     }
 
-    private static String findFirstMatch(List<String> keywords,
-                                         String lowerAnchor, String lowerContext, String lowerUrl) {
-        if (keywords == null || keywords.isEmpty()) {
+    private static String findFirstMatch(List<String> keywords, RuleMatcher.Candidate candidate) {
+        if (keywords == null || keywords.isEmpty() || candidate == null) {
             return null;
         }
         for (String kw : keywords) {
-            String lowerKw = kw.toLowerCase(Locale.ROOT);
-            if (lowerAnchor.contains(lowerKw) || lowerContext.contains(lowerKw) || lowerUrl.contains(lowerKw)) {
+            if (kw == null || kw.isBlank() || RuleMatcher.isPureExclusionRule(kw)) {
+                continue;
+            }
+            if (RuleMatcher.matchesSingleRule(kw, candidate)) {
                 return kw;
             }
         }

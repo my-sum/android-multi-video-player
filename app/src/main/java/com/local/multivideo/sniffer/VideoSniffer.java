@@ -444,7 +444,7 @@ public final class VideoSniffer {
         if (!headers.containsKey("User-Agent") && fallbackUserAgent != null && !fallbackUserAgent.isBlank()) {
             headers.put("User-Agent", fallbackUserAgent);
         }
-        String liveCookie = readLiveCookie(mediaUrl, pageUrl);
+        String liveCookie = readLiveCookie(mediaUrl);
         if (liveCookie != null) {
             String merged = mergeCookies(headers.get("Cookie"), liveCookie);
             if (!merged.isBlank()) {
@@ -482,7 +482,7 @@ public final class VideoSniffer {
         if (!hasHeaderIgnoreCase(headers, "User-Agent")) {
             headers.put("User-Agent", cleanMobileUserAgent(null));
         }
-        String liveCookie = readLiveCookie(source.uri == null ? null : source.uri.toString(), source.pageUrl);
+        String liveCookie = readLiveCookie(source.uri.toString());
         String finalCookie = mergeCookies(savedCookie, liveCookie);
         if (!finalCookie.isBlank()) {
             headers.put("Cookie", finalCookie);
@@ -506,13 +506,12 @@ public final class VideoSniffer {
         return false;
     }
 
-    private static String readLiveCookie(String mediaUrl, String pageUrl) {
+    private static String readLiveCookie(String mediaUrl) {
+        // A shared page URL can point to an unrelated site. Let CookieManager apply
+        // domain, path and secure constraints to the actual media request only.
+        if (mediaUrl == null || mediaUrl.isBlank()) return null;
         try {
-            CookieManager cm = CookieManager.getInstance();
-            String mediaCookie = (mediaUrl != null && !mediaUrl.isBlank()) ? cm.getCookie(mediaUrl) : null;
-            String pageCookie = (pageUrl != null && !pageUrl.isBlank()) ? cm.getCookie(pageUrl) : null;
-            String combined = mergeCookies(pageCookie, mediaCookie);
-            return combined.isBlank() ? null : combined;
+            return CookieManager.getInstance().getCookie(mediaUrl);
         } catch (Exception ignored) {
             return null;
         }

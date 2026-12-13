@@ -53,4 +53,17 @@ public class HttpPageVideoExtractorTest {
         List<String> iframes = HttpPageVideoExtractor.extractPlayerIframeUrls(html, "https://site.example.com/watch/42");
         assertEquals(List.of("https://site.example.com/embed/player.html?id=42"), iframes);
     }
+
+    @Test
+    public void extractsSingleQuotedAndBase64EncodedPlayerUrls() {
+        // Base64 of "https://cdn.demo.net/hls/ep1/index.m3u8"
+        String b64 = java.util.Base64.getEncoder().encodeToString(
+                "https://cdn.demo.net/hls/ep1/index.m3u8".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String html = "<script>var player_aaaa = { url: '" + b64 + "', backup: 'https://cdn.demo.net/v/alt.mp4' };</script>";
+        List<String> urls = HttpPageVideoExtractor.extractMediaUrlsFromHtml(html, "https://site.demo.net/play/1");
+
+        assertTrue(urls.contains("https://cdn.demo.net/hls/ep1/index.m3u8"));
+        assertTrue(urls.contains("https://cdn.demo.net/v/alt.mp4"));
+        assertTrue(HttpPageVideoExtractor.hasVideoPlayerSignal(html, "https://site.demo.net/play/1"));
+    }
 }

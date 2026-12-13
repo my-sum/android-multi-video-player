@@ -40,6 +40,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebViewDatabase;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -111,6 +112,19 @@ public final class BrowserWorkspaceView extends LinearLayout {
     private static final int[] TAB_THUMB_COLORS = {
             0xff1f4068, 0xff40739e, 0xff3a1c71, 0xff134e5e
     };
+    private static final int INCOGNITO_BAR_BG = 0xff1f1b2e;
+    private static final int INCOGNITO_BAR_BORDER = 0xff342d4a;
+    private static final int INCOGNITO_OMNI_BG = 0xff2c2640;
+    private static final int INCOGNITO_FG = 0xfff3f0ff;
+    private static final int INCOGNITO_HINT = 0xffaba3c4;
+    private static final int INCOGNITO_ACCENT = 0xffa78bfa;
+    private static final int INCOGNITO_BADGE_BG = 0xff5b3fa6;
+    private static final int INCOGNITO_HOME_BG = 0xff181524;
+    private static final int INCOGNITO_CARD_BG = 0xff231e33;
+    private static final int INCOGNITO_CARD_ACTIVE_BG = 0xff2d2546;
+    private static final int INCOGNITO_CARD_BORDER = 0xff423861;
+    private static final int THUMB_TARGET_WIDTH_PX = 240;
+    private static final long UNDO_BANNER_TIMEOUT_MS = 6000L;
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -122,20 +136,38 @@ public final class BrowserWorkspaceView extends LinearLayout {
     };
 
     private static final class BrowserTab {
-        final WebView webView;
+        WebView webView;
+        final boolean incognito;
         final List<VideoSource> detectedVideos = new ArrayList<>();
         String url = "";
         String title = "";
         String userAgent = "";
+        String pendingRestoreUrl = "";
+        boolean desktopMode = false;
         boolean showingHome = true;
         boolean hasLoadedPage = false;
         boolean waitingForNewPageCommit = false;
         boolean loading = false;
         boolean bubbleVisible = false;
         int progress = 100;
+        Bitmap thumbnail;
 
-        BrowserTab(WebView webView) {
+        BrowserTab(WebView webView, boolean incognito, boolean desktopMode) {
             this.webView = webView;
+            this.incognito = incognito;
+            this.desktopMode = desktopMode;
+        }
+    }
+
+    private static final class ClosedTabSnapshot {
+        final String url;
+        final String title;
+        final boolean desktopMode;
+
+        ClosedTabSnapshot(String url, String title, boolean desktopMode) {
+            this.url = url;
+            this.title = title;
+            this.desktopMode = desktopMode;
         }
     }
 
@@ -148,7 +180,9 @@ public final class BrowserWorkspaceView extends LinearLayout {
     private final List<BrowserTab> tabs = new ArrayList<>();
 
     private LinearLayout topAddressBar;
+    private View topAddressBarBorder;
     private LinearLayout topOmniboxCapsule;
+    private TextView topIncognitoBadge;
     private ImageView topOmniboxSearchIcon;
     private TextView topInsecureTag;
     private TextView topTabsBox;
@@ -162,12 +196,19 @@ public final class BrowserWorkspaceView extends LinearLayout {
     private FrameLayout contentStage;
     private FrameLayout webContainer;
     private ScrollView homeView;
+    private LinearLayout incognitoHomeBanner;
+    private TextView homeTitleView;
+    private TextView homeSubtitleView;
     private LinearLayout homeBookmarksContainer;
 
     private CaptureBubbleView captureBubble;
     private FrameLayout captureCardHost;
+    private ScrollView captureCardScrollView;
+    private Button captureKeepBtn;
+    private Button captureKeepPlayBtn;
     private FrameLayout tabSheetHost;
     private FrameLayout menuSheetHost;
+    private LinearLayout floatingUndoBanner;
 
     private int activeTabIndex = -1;
     private int safeLeft;
@@ -176,6 +217,8 @@ public final class BrowserWorkspaceView extends LinearLayout {
     private boolean bubblePositioned;
     private boolean captureCardVisible;
     private final Set<String> cardSelectedIds = new LinkedHashSet<>();
+    private final List<ClosedTabSnapshot> lastClosedBatch = new ArrayList<>();
+    private final Runnable hideFloatingUndoRunnable = this::hideFloatingUndoBanner;
     private final BackgroundDiscoveryService.StatusListener discoveryStatusListener =
             snapshot -> mainHandler.post(this::updatePageActionsIndicator);
 
@@ -192,7 +235,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         buildTopAddressBar();
         buildTopProgressLine();
         buildContentStage();
-        createNewTab(null, true);
+        restoreSavedTabSessionOrCreateDefault();
     }
 
     @Override
@@ -253,7 +296,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
     public void reloadOrStop() {
         BrowserTab tab = activeTab();
-        if (tab == null || tab.showingHome) {
+        if (tab == null || tab.showingHome || tab.webView == null) {
             return;
         }
         if (tab.loading) {
@@ -344,7 +387,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         if (tab.showingHome) {
             return;
         }
-        if (tab.webView.canGoBack()) {
+        if (tab.webView != null && tab.webView.canGoBack()) {
             tab.webView.goBack();
         } else {
             navigateTabToHome(tab);
@@ -357,11 +400,18 @@ public final class BrowserWorkspaceView extends LinearLayout {
             return;
         }
         if (tab.showingHome && !tab.url.isBlank()) {
+            ensureWebView(tab);
             tab.showingHome = false;
             tab.waitingForNewPageCommit = false;
+            if (!tab.pendingRestoreUrl.isBlank()) {
+                String restore = tab.pendingRestoreUrl;
+                tab.pendingRestoreUrl = "";
+                loadRestoredUrlInTab(tab, restore);
+                return;
+            }
             tab.webView.onResume();
             syncActiveTabUi();
-        } else if (tab.webView.canGoForward()) {
+        } else if (tab.webView != null && tab.webView.canGoForward()) {
             tab.webView.goForward();
         }
     }
@@ -374,32 +424,38 @@ public final class BrowserWorkspaceView extends LinearLayout {
             syncActiveTabUi();
             return;
         }
-        int existingBlankHome = findBlankHomeTabIndex();
+        boolean incognito = current != null && current.incognito;
+        int existingBlankHome = findBlankHomeTabIndex(incognito);
         if (existingBlankHome >= 0) {
             selectTab(existingBlankHome);
             refreshHomeBookmarks();
             return;
         }
-        createNewTab(null, true);
+        createNewTab(null, true, incognito);
     }
 
     public void onExternalPrefsChanged(boolean reloadUa) {
         refreshHomeBookmarks();
         if (reloadUa) {
+            boolean desktopUa = prefs.isDesktopUa();
             for (BrowserTab t : tabs) {
-                applyUserAgent(t);
+                t.desktopMode = desktopUa;
+                if (t.webView != null) {
+                    applyUserAgent(t);
+                }
             }
             BrowserTab current = activeTab();
-            if (current != null && !current.showingHome) {
+            if (current != null && !current.showingHome && current.webView != null) {
                 current.webView.reload();
             }
+            persistTabSession();
         }
     }
 
-    private int findBlankHomeTabIndex() {
+    private int findBlankHomeTabIndex(boolean incognito) {
         for (int i = 0; i < tabs.size(); i++) {
             BrowserTab t = tabs.get(i);
-            if (t.showingHome && t.url.isBlank()) {
+            if (t.incognito == incognito && t.showingHome && t.url.isBlank()) {
                 return i;
             }
         }
@@ -409,7 +465,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
     public void openUrl(String url) {
         BrowserTab tab = activeTab();
         if (tab == null) {
-            createNewTab(url, true);
+            createNewTab(url, true, false);
         } else {
             loadInputInTab(tab, url);
         }
@@ -430,7 +486,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         }
         BrowserTab tab = activeTab();
         if (tab != null && !tab.showingHome) {
-            if (tab.webView.canGoBack()) {
+            if (tab.webView != null && tab.webView.canGoBack()) {
                 tab.webView.goBack();
             } else {
                 navigateTabToHome(tab);
@@ -443,28 +499,66 @@ public final class BrowserWorkspaceView extends LinearLayout {
     public void onHostResume() {
         refreshHomeBookmarks();
         BrowserTab tab = activeTab();
-        if (tab != null && !tab.showingHome) {
+        if (tab != null && !tab.showingHome && tab.webView != null) {
             tab.webView.onResume();
         }
     }
 
     public void onHostPause() {
         BrowserTab tab = activeTab();
-        if (tab != null) {
+        if (tab != null && tab.webView != null) {
             tab.webView.onPause();
         }
+        persistTabSession();
         VideoSniffer.flushCookiesSafely();
     }
 
+    public void saveSessionNow() {
+        persistTabSession();
+    }
+
+    public void clearWebCache() {
+        boolean clearedDisk = false;
+        for (BrowserTab tab : tabs) {
+            if (tab.webView != null) {
+                try {
+                    tab.webView.clearCache(!clearedDisk);
+                    clearedDisk = true;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (!clearedDisk) {
+            WebView temp = null;
+            try {
+                temp = new WebView(context);
+                temp.clearCache(true);
+            } catch (Exception ignored) {
+            } finally {
+                if (temp != null) {
+                    try {
+                        temp.destroy();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
     public void destroyAll() {
+        persistTabSession();
         VideoSniffer.flushCookiesSafely();
+        mainHandler.removeCallbacks(hideFloatingUndoRunnable);
         hideMenuSheet();
         for (BrowserTab tab : tabs) {
-            try {
-                tab.webView.stopLoading();
-                tab.webView.removeJavascriptInterface(VideoSniffer.JS_BRIDGE_NAME);
-                tab.webView.destroy();
-            } catch (Exception ignored) {
+            recycleTabThumbnail(tab);
+            if (tab.webView != null) {
+                try {
+                    tab.webView.stopLoading();
+                    tab.webView.removeJavascriptInterface(VideoSniffer.JS_BRIDGE_NAME);
+                    tab.webView.destroy();
+                } catch (Exception ignored) {
+                }
             }
         }
         tabs.clear();
@@ -486,6 +580,16 @@ public final class BrowserWorkspaceView extends LinearLayout {
         topOmniboxCapsule.setGravity(Gravity.CENTER_VERTICAL);
         topOmniboxCapsule.setBackground(shape(context, TOP_OMNI_BG, 20, 0));
         topOmniboxCapsule.setPadding(dp(context, 12), 0, dp(context, 6), 0);
+
+        topIncognitoBadge = text(context, 10, ON_ACCENT);
+        topIncognitoBadge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        topIncognitoBadge.setText(R.string.browser_incognito_badge);
+        topIncognitoBadge.setPadding(dp(context, 6), dp(context, 2), dp(context, 6), dp(context, 2));
+        topIncognitoBadge.setBackground(shape(context, INCOGNITO_BADGE_BG, 8, 0));
+        topIncognitoBadge.setVisibility(GONE);
+        LinearLayout.LayoutParams incogBadgeLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        incogBadgeLp.setMarginEnd(dp(context, 6));
+        topOmniboxCapsule.addView(topIncognitoBadge, incogBadgeLp);
 
         topOmniboxSearchIcon = new ImageView(context);
         topOmniboxSearchIcon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
@@ -602,9 +706,9 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
         topAddressBar.addView(inner, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        View border = divider(context);
-        border.setBackgroundColor(TOP_BAR_BORDER);
-        topAddressBar.addView(border, new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+        topAddressBarBorder = divider(context);
+        topAddressBarBorder.setBackgroundColor(TOP_BAR_BORDER);
+        topAddressBar.addView(topAddressBarBorder, new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
 
         addView(topAddressBar, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
@@ -613,15 +717,40 @@ public final class BrowserWorkspaceView extends LinearLayout {
         if (topOmniboxInput == null) {
             return;
         }
+        boolean incognito = tab != null && tab.incognito;
         boolean focused = topOmniboxInput.hasFocus();
         boolean onPage = tab != null && !tab.showingHome && !tab.url.isBlank();
+
+        int barBg = incognito ? INCOGNITO_BAR_BG : TOP_BAR_BG;
+        int borderCol = incognito ? INCOGNITO_BAR_BORDER : TOP_BAR_BORDER;
+        int omniBg = incognito ? INCOGNITO_OMNI_BG : TOP_OMNI_BG;
+        int fgCol = incognito ? INCOGNITO_FG : FOREGROUND;
+        int hintCol = incognito ? INCOGNITO_HINT : TOP_HINT;
+        int tabsCol = incognito ? INCOGNITO_ACCENT : FOREGROUND;
+
+        if (topAddressBar != null) {
+            topAddressBar.setBackgroundColor(barBg);
+        }
+        if (topAddressBarBorder != null) {
+            topAddressBarBorder.setBackgroundColor(borderCol);
+        }
+        if (topOmniboxCapsule != null) {
+            topOmniboxCapsule.setBackground(shape(context, omniBg, 20, incognito ? INCOGNITO_CARD_BORDER : 0));
+        }
+        if (topIncognitoBadge != null) {
+            topIncognitoBadge.setVisibility(incognito ? VISIBLE : GONE);
+        }
+        topOmniboxInput.setTextColor(fgCol);
+        topOmniboxInput.setHintTextColor(hintCol);
+        topOmniboxInput.setHint(incognito ? R.string.browser_incognito_omnibox_hint : R.string.browser_omnibox_hint);
+
         if (!focused) {
-            topOmniboxInput.setText(onPage ? buildOmniboxLabel(tab.url) : "");
+            topOmniboxInput.setText(onPage ? buildOmniboxLabel(tab.url, hintCol) : "");
         }
         boolean secure = onPage && tab.url.startsWith("https://");
         if (topOmniboxSearchIcon != null) {
             topOmniboxSearchIcon.setImageDrawable(new ControlIcon(
-                    context, onPage ? Symbol.LOCK : Symbol.SEARCH, TOP_HINT, 16));
+                    context, onPage ? Symbol.LOCK : Symbol.SEARCH, incognito ? INCOGNITO_ACCENT : TOP_HINT, 16));
         }
         if (topInsecureTag != null) {
             topInsecureTag.setVisibility(onPage && !secure ? VISIBLE : GONE);
@@ -632,17 +761,22 @@ public final class BrowserWorkspaceView extends LinearLayout {
             if (showReload) {
                 boolean isLoading = tab.loading && tab.progress < 100;
                 topOmniboxReloadBtn.setImageDrawable(new ControlIcon(
-                        context, isLoading ? Symbol.CLOSE : Symbol.RETRY, TOP_HINT, 16));
+                        context, isLoading ? Symbol.CLOSE : Symbol.RETRY, hintCol, 16));
             }
         }
         if (topTabsBox != null) {
             topTabsBox.setText(String.valueOf(Math.max(1, tabs.size())));
+            topTabsBox.setTextColor(tabsCol);
+            topTabsBox.setBackground(borderStroke(context, 6, tabsCol, 2));
+        }
+        if (progressBar != null) {
+            progressBar.setProgressTintList(ColorStateList.valueOf(incognito ? INCOGNITO_ACCENT : ACCENT));
         }
         updatePageActionsIndicator();
     }
 
     /** Address-bar label: bold host followed by the grey path (+ query), truncated for long URLs. */
-    private CharSequence buildOmniboxLabel(String url) {
+    private CharSequence buildOmniboxLabel(String url, int pathColor) {
         String host = formatDisplayHost(url);
         String rest = "";
         try {
@@ -664,7 +798,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         SpannableString label = new SpannableString(host + rest);
         label.setSpan(new StyleSpan(Typeface.BOLD), 0, host.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         if (!rest.isEmpty()) {
-            label.setSpan(new ForegroundColorSpan(TOP_HINT), host.length(), label.length(),
+            label.setSpan(new ForegroundColorSpan(pathColor), host.length(), label.length(),
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return label;
@@ -675,13 +809,16 @@ public final class BrowserWorkspaceView extends LinearLayout {
             return;
         }
         BrowserTab tab = activeTab();
+        boolean incognito = tab != null && tab.incognito;
         boolean onPage = tab != null && !tab.showingHome;
         boolean crawlRunning = BackgroundDiscoveryService.isRunning();
         boolean bubbleActive = onPage && tab.bubbleVisible;
         boolean hasPassiveHits = onPage && !tab.detectedVideos.isEmpty();
         boolean highlight = crawlRunning || bubbleActive;
+        int defaultColor = incognito ? INCOGNITO_FG : FOREGROUND;
+        int activeColor = incognito ? INCOGNITO_ACCENT : ACCENT;
         pageActionsBtn.setImageDrawable(new ControlIcon(
-                context, Symbol.SHOW_BAR, highlight ? ACCENT : FOREGROUND, 20));
+                context, Symbol.SHOW_BAR, highlight ? activeColor : defaultColor, 20));
         pageActionsDot.setVisibility((crawlRunning || bubbleActive || hasPassiveHits) ? VISIBLE : GONE);
     }
 
@@ -748,6 +885,20 @@ public final class BrowserWorkspaceView extends LinearLayout {
         menuSheetHost.setOnClickListener(v -> hideMenuSheet());
         contentStage.addView(menuSheetHost, new FrameLayout.LayoutParams(MATCH, MATCH));
 
+        // Floating undo-close snackbar (shown briefly when tabs are closed outside the tab sheet)
+        floatingUndoBanner = row(context);
+        floatingUndoBanner.setGravity(Gravity.CENTER_VERTICAL);
+        floatingUndoBanner.setBackground(shape(context, 0xee1f2533, 14, 0));
+        floatingUndoBanner.setElevation(dp(context, 10));
+        floatingUndoBanner.setPadding(dp(context, 14), dp(context, 10), dp(context, 10), dp(context, 10));
+        floatingUndoBanner.setVisibility(GONE);
+        FrameLayout.LayoutParams undoLp = new FrameLayout.LayoutParams(
+                MATCH, WRAP, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        undoLp.setMarginStart(dp(context, 14));
+        undoLp.setMarginEnd(dp(context, 14));
+        undoLp.bottomMargin = dp(context, 14);
+        contentStage.addView(floatingUndoBanner, undoLp);
+
         addView(contentStage, new LinearLayout.LayoutParams(MATCH, 0, 1f));
     }
 
@@ -758,7 +909,28 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
         LinearLayout inner = column(context);
         inner.setGravity(Gravity.CENTER_HORIZONTAL);
-        inner.setPadding(dp(context, 22), dp(context, 48), dp(context, 22), dp(context, 32));
+        inner.setPadding(dp(context, 22), dp(context, 36), dp(context, 22), dp(context, 32));
+
+        // Incognito notice banner (visible only on incognito tabs)
+        incognitoHomeBanner = row(context);
+        incognitoHomeBanner.setGravity(Gravity.CENTER_VERTICAL);
+        incognitoHomeBanner.setBackground(shape(context, INCOGNITO_CARD_ACTIVE_BG, 14, INCOGNITO_CARD_BORDER));
+        incognitoHomeBanner.setPadding(dp(context, 12), dp(context, 9), dp(context, 12), dp(context, 9));
+        incognitoHomeBanner.setVisibility(GONE);
+        TextView incogTag = text(context, 10, ON_ACCENT);
+        incogTag.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        incogTag.setText(R.string.browser_incognito_badge);
+        incogTag.setPadding(dp(context, 7), dp(context, 2), dp(context, 7), dp(context, 2));
+        incogTag.setBackground(shape(context, INCOGNITO_BADGE_BG, 8, 0));
+        LinearLayout.LayoutParams tagLp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        tagLp.setMarginEnd(dp(context, 8));
+        incognitoHomeBanner.addView(incogTag, tagLp);
+        TextView incogHint = text(context, 11, INCOGNITO_FG);
+        incogHint.setText(R.string.browser_incognito_banner_hint);
+        incognitoHomeBanner.addView(incogHint, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        bannerLp.bottomMargin = dp(context, 20);
+        inner.addView(incognitoHomeBanner, bannerLp);
 
         // Clean minimalist Duoniao brand mark
         LinearLayout brandRow = row(context);
@@ -771,28 +943,46 @@ public final class BrowserWorkspaceView extends LinearLayout {
         logoLp.setMarginEnd(dp(context, 10));
         brandRow.addView(brandLogo, logoLp);
 
-        TextView title = text(context, 28, FOREGROUND);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        title.setText(R.string.browser_home_title);
-        brandRow.addView(title, new LinearLayout.LayoutParams(WRAP, WRAP));
+        homeTitleView = text(context, 28, FOREGROUND);
+        homeTitleView.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        homeTitleView.setText(R.string.browser_home_title);
+        brandRow.addView(homeTitleView, new LinearLayout.LayoutParams(WRAP, WRAP));
         inner.addView(brandRow, new LinearLayout.LayoutParams(WRAP, WRAP));
 
-        TextView subtitle = text(context, 12, SECONDARY);
-        subtitle.setText(R.string.browser_home_subtitle);
-        subtitle.setGravity(Gravity.CENTER);
+        homeSubtitleView = text(context, 12, SECONDARY);
+        homeSubtitleView.setText(R.string.browser_home_subtitle);
+        homeSubtitleView.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(WRAP, WRAP);
         subLp.topMargin = dp(context, 8);
-        inner.addView(subtitle, subLp);
+        inner.addView(homeSubtitleView, subLp);
 
         // Unified 4-column squircle icon grid (App quick entries + User bookmarks)
         homeBookmarksContainer = column(context);
         LinearLayout.LayoutParams bmGridLp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        bmGridLp.topMargin = dp(context, 44);
+        bmGridLp.topMargin = dp(context, 40);
         inner.addView(homeBookmarksContainer, bmGridLp);
 
         scroll.addView(inner, new FrameLayout.LayoutParams(MATCH, WRAP));
         refreshHomeBookmarks();
         return scroll;
+    }
+
+    private void updateHomeIncognitoStyle(boolean incognito) {
+        if (homeView == null) {
+            return;
+        }
+        homeView.setBackgroundColor(incognito ? INCOGNITO_HOME_BG : HOME_BG);
+        if (incognitoHomeBanner != null) {
+            incognitoHomeBanner.setVisibility(incognito ? VISIBLE : GONE);
+        }
+        if (homeTitleView != null) {
+            homeTitleView.setText(incognito ? R.string.browser_incognito_home_title : R.string.browser_home_title);
+            homeTitleView.setTextColor(incognito ? INCOGNITO_FG : FOREGROUND);
+        }
+        if (homeSubtitleView != null) {
+            homeSubtitleView.setText(incognito ? R.string.browser_incognito_home_subtitle : R.string.browser_home_subtitle);
+            homeSubtitleView.setTextColor(incognito ? INCOGNITO_HINT : SECONDARY);
+        }
     }
 
     private void refreshHomeBookmarks() {
@@ -863,7 +1053,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         }
         tile.addView(iconHost, new LinearLayout.LayoutParams(dp(context, 54), dp(context, 52)));
 
-        TextView label = text(context, 11, FOREGROUND);
+        TextView label = text(context, 11, isActiveTabIncognito() ? INCOGNITO_FG : FOREGROUND);
         label.setSingleLine();
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setGravity(Gravity.CENTER);
@@ -892,7 +1082,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         icon.setBackground(shape(context, tintBg, 15, 0));
         tile.addView(icon, new LinearLayout.LayoutParams(dp(context, 46), dp(context, 46)));
 
-        TextView label = text(context, 11, FOREGROUND);
+        TextView label = text(context, 11, isActiveTabIncognito() ? INCOGNITO_FG : FOREGROUND);
         label.setSingleLine();
         label.setEllipsize(TextUtils.TruncateAt.END);
         label.setGravity(Gravity.CENTER);
@@ -917,7 +1107,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         return tile;
     }
 
-    // ---- Tab Management ----
+    // ---- Tab Management & Session Persistence ----
 
     private BrowserTab activeTab() {
         if (activeTabIndex < 0 || activeTabIndex >= tabs.size()) {
@@ -926,16 +1116,69 @@ public final class BrowserWorkspaceView extends LinearLayout {
         return tabs.get(activeTabIndex);
     }
 
+    private boolean isActiveTabIncognito() {
+        BrowserTab t = activeTab();
+        return t != null && t.incognito;
+    }
+
+    private void restoreSavedTabSessionOrCreateDefault() {
+        TabSessionCodec.TabSession session = prefs.loadTabSession();
+        if (session.tabs.isEmpty()) {
+            createNewTab(null, true, false);
+            return;
+        }
+        for (TabSessionCodec.TabRecord rec : session.tabs) {
+            BrowserTab lazyTab = new BrowserTab(null, false, rec.desktopMode);
+            lazyTab.url = rec.url;
+            lazyTab.title = rec.title;
+            lazyTab.showingHome = false;
+            lazyTab.hasLoadedPage = false;
+            lazyTab.pendingRestoreUrl = rec.url;
+            tabs.add(lazyTab);
+        }
+        // Cold-start speedup: only instantiate WebView & load URL for the single active tab.
+        selectTab(session.activeIndex);
+    }
+
+    private void persistTabSession() {
+        List<TabSessionCodec.TabRecord> records = new ArrayList<>(tabs.size());
+        for (BrowserTab tab : tabs) {
+            String effectiveUrl = tab.showingHome ? "" : tab.url;
+            records.add(new TabSessionCodec.TabRecord(
+                    effectiveUrl, tab.title, tab.desktopMode, tab.incognito));
+        }
+        prefs.saveTabSession(records, activeTabIndex);
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    private BrowserTab createNewTab(String initialUrl, boolean switchTo) {
-        WebView wv = new WebView(context);
-        BrowserTab tab = new BrowserTab(wv);
+    private void ensureWebView(BrowserTab tab) {
+        if (tab == null || tab.webView != null) {
+            return;
+        }
+        tab.webView = new WebView(context);
         configureWebView(tab);
+    }
+
+    private BrowserTab createNewTab(String initialUrl, boolean switchTo) {
+        return createNewTab(initialUrl, switchTo, false);
+    }
+
+    private BrowserTab createNewIncognitoTab(String initialUrl, boolean switchTo) {
+        return createNewTab(initialUrl, switchTo, true);
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private BrowserTab createNewTab(String initialUrl, boolean switchTo, boolean incognito) {
+        BrowserTab tab = new BrowserTab(null, incognito, prefs.isDesktopUa());
+        if (switchTo || activeTabIndex < 0 || (initialUrl != null && !initialUrl.isBlank())) {
+            ensureWebView(tab);
+        }
         tabs.add(tab);
         if (switchTo || activeTabIndex < 0) {
             selectTab(tabs.size() - 1);
         } else {
             syncActiveTabUi();
+            persistTabSession();
         }
         if (initialUrl != null && !initialUrl.isBlank()) {
             loadInputInTab(tab, initialUrl);
@@ -949,22 +1192,31 @@ public final class BrowserWorkspaceView extends LinearLayout {
         }
         BrowserTab prev = activeTab();
         if (prev != null && prev != tabs.get(index)) {
-            prev.webView.onPause();
+            captureTabThumbnail(prev);
+            if (prev.webView != null) {
+                prev.webView.onPause();
+            }
         }
         activeTabIndex = index;
         BrowserTab current = tabs.get(index);
+        ensureWebView(current);
         webContainer.removeAllViews();
         if (current.webView.getParent() instanceof ViewGroup parent) {
             parent.removeView(current.webView);
         }
         webContainer.addView(current.webView, new FrameLayout.LayoutParams(MATCH, MATCH));
-        if (!current.showingHome) {
+        if (!current.pendingRestoreUrl.isBlank()) {
+            String urlToLoad = current.pendingRestoreUrl;
+            current.pendingRestoreUrl = "";
+            loadRestoredUrlInTab(current, urlToLoad);
+        } else if (!current.showingHome) {
             current.webView.onResume();
         } else {
             refreshHomeBookmarks();
         }
         hideCaptureCard();
         syncActiveTabUi();
+        persistTabSession();
     }
 
     private void closeTab(int index) {
@@ -972,36 +1224,275 @@ public final class BrowserWorkspaceView extends LinearLayout {
             return;
         }
         BrowserTab removed = tabs.remove(index);
-        try {
-            webContainer.removeView(removed.webView);
-            removed.webView.stopLoading();
-            removed.webView.removeJavascriptInterface(VideoSniffer.JS_BRIDGE_NAME);
-            removed.webView.destroy();
-        } catch (Exception ignored) {
+        boolean wasIncognito = removed.incognito;
+        if (!wasIncognito && !removed.showingHome && !removed.url.isBlank()) {
+            lastClosedBatch.clear();
+            lastClosedBatch.add(new ClosedTabSnapshot(removed.url, removed.title, removed.desktopMode));
         }
+
+        boolean lastIncognitoClosed = wasIncognito && !hasAnyIncognitoTab();
+        destroyTabResources(removed, lastIncognitoClosed);
+
+        if (lastIncognitoClosed) {
+            Toast.makeText(context, R.string.browser_incognito_closed_cleaned, Toast.LENGTH_SHORT).show();
+        }
+
         if (tabs.isEmpty()) {
             activeTabIndex = -1;
-            createNewTab(null, true);
+            createNewTab(null, true, false);
         } else {
             int nextIndex = Math.min(index, tabs.size() - 1);
             activeTabIndex = -1;
             selectTab(nextIndex);
         }
+        persistTabSession();
+        if (!wasIncognito && !lastClosedBatch.isEmpty()
+                && (tabSheetHost == null || tabSheetHost.getVisibility() != VISIBLE)) {
+            showFloatingUndoBanner();
+        }
+    }
+
+    private void closeAllNormalTabs() {
+        List<ClosedTabSnapshot> closed = new ArrayList<>();
+        List<BrowserTab> remaining = new ArrayList<>();
+        for (BrowserTab tab : tabs) {
+            if (tab.incognito) {
+                remaining.add(tab);
+            } else {
+                if (!tab.showingHome && !tab.url.isBlank()) {
+                    closed.add(new ClosedTabSnapshot(tab.url, tab.title, tab.desktopMode));
+                }
+                destroyTabResources(tab, false);
+            }
+        }
+        if (!closed.isEmpty()) {
+            lastClosedBatch.clear();
+            lastClosedBatch.addAll(closed);
+        }
+        tabs.clear();
+        tabs.addAll(remaining);
+        if (tabs.isEmpty()) {
+            activeTabIndex = -1;
+            createNewTab(null, true, false);
+        } else {
+            activeTabIndex = -1;
+            selectTab(0);
+        }
+        persistTabSession();
+    }
+
+    private void undoLastClosedTabs() {
+        if (lastClosedBatch.isEmpty()) {
+            return;
+        }
+        List<ClosedTabSnapshot> toRestore = new ArrayList<>(lastClosedBatch);
+        lastClosedBatch.clear();
+        hideFloatingUndoBanner();
+
+        // Replace solitary blank normal home tab so undo feels instant and tidy.
+        if (tabs.size() == 1) {
+            BrowserTab only = tabs.get(0);
+            if (!only.incognito && only.showingHome && only.url.isBlank()) {
+                destroyTabResources(only, false);
+                tabs.clear();
+                activeTabIndex = -1;
+            }
+        }
+
+        int targetSelectIndex = -1;
+        for (int i = 0; i < toRestore.size(); i++) {
+            ClosedTabSnapshot snap = toRestore.get(i);
+            BrowserTab tab = new BrowserTab(null, false, snap.desktopMode);
+            tab.url = snap.url;
+            tab.title = snap.title;
+            tab.showingHome = false;
+            tab.hasLoadedPage = false;
+            tab.pendingRestoreUrl = snap.url;
+            tabs.add(tab);
+            targetSelectIndex = tabs.size() - 1;
+        }
+        if (targetSelectIndex >= 0) {
+            selectTab(targetSelectIndex);
+        }
+        persistTabSession();
+    }
+
+    private boolean hasAnyIncognitoTab() {
+        for (BrowserTab tab : tabs) {
+            if (tab.incognito) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int countNormalTabs() {
+        int count = 0;
+        for (BrowserTab tab : tabs) {
+            if (!tab.incognito) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean hasClosableNormalTabs() {
+        int normalCount = countNormalTabs();
+        if (normalCount == 0) {
+            return false;
+        }
+        if (normalCount > 1) {
+            return true;
+        }
+        for (BrowserTab tab : tabs) {
+            if (!tab.incognito) {
+                return !tab.showingHome || !tab.url.isBlank();
+            }
+        }
+        return false;
+    }
+
+    private void destroyTabResources(BrowserTab tab, boolean cleanLastIncognitoState) {
+        if (tab == null) {
+            return;
+        }
+        recycleTabThumbnail(tab);
+        if (tab.webView != null) {
+            try {
+                webContainer.removeView(tab.webView);
+                tab.webView.stopLoading();
+                if (tab.incognito) {
+                    tab.webView.clearFormData();
+                    tab.webView.clearHistory();
+                    tab.webView.clearSslPreferences();
+                    if (cleanLastIncognitoState) {
+                        tab.webView.clearCache(false);
+                    }
+                }
+                tab.webView.removeJavascriptInterface(VideoSniffer.JS_BRIDGE_NAME);
+                tab.webView.destroy();
+            } catch (Exception ignored) {
+            }
+            tab.webView = null;
+        }
+        if (cleanLastIncognitoState) {
+            try {
+                WebViewDatabase.getInstance(context).clearFormData();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void captureTabThumbnail(BrowserTab tab) {
+        if (tab == null || tab.showingHome || tab.webView == null || tab.waitingForNewPageCommit) {
+            return;
+        }
+        int srcW = tab.webView.getWidth();
+        int srcH = tab.webView.getHeight();
+        if (srcW <= 0 || srcH <= 0 || tab.webView.getVisibility() != VISIBLE) {
+            return;
+        }
+        int targetW = Math.min(THUMB_TARGET_WIDTH_PX, srcW);
+        float scale = targetW / (float) srcW;
+        int targetH = Math.max(120, Math.min(360, Math.round(srcH * scale)));
+        Bitmap bmp = null;
+        try {
+            bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565);
+            Canvas canvas = new Canvas(bmp);
+            canvas.scale(scale, scale);
+            canvas.translate(-tab.webView.getScrollX(), -tab.webView.getScrollY());
+            tab.webView.draw(canvas);
+            recycleTabThumbnail(tab);
+            tab.thumbnail = bmp;
+        } catch (Throwable ignored) {
+            if (bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private void recycleTabThumbnail(BrowserTab tab) {
+        if (tab != null && tab.thumbnail != null) {
+            if (!tab.thumbnail.isRecycled()) {
+                tab.thumbnail.recycle();
+            }
+            tab.thumbnail = null;
+        }
+    }
+
+    private String formatUndoClosedMessage() {
+        if (lastClosedBatch.isEmpty()) {
+            return "";
+        }
+        if (lastClosedBatch.size() == 1) {
+            ClosedTabSnapshot one = lastClosedBatch.get(0);
+            String label = one.title.isBlank() ? formatDisplayHost(one.url) : one.title;
+            return context.getString(R.string.browser_tabs_closed_undo_msg, label);
+        }
+        return context.getString(R.string.browser_tabs_closed_many_undo_msg, lastClosedBatch.size());
+    }
+
+    private void showFloatingUndoBanner() {
+        if (floatingUndoBanner == null || lastClosedBatch.isEmpty()) {
+            return;
+        }
+        floatingUndoBanner.removeAllViews();
+        TextView msg = text(context, 12, ON_ACCENT);
+        msg.setSingleLine();
+        msg.setEllipsize(TextUtils.TruncateAt.END);
+        msg.setText(formatUndoClosedMessage());
+        floatingUndoBanner.addView(msg, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        TextView undoBtn = text(context, 12, 0xff8ab4ff);
+        undoBtn.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        undoBtn.setText(R.string.browser_tabs_undo_action);
+        undoBtn.setPadding(dp(context, 10), dp(context, 4), dp(context, 6), dp(context, 4));
+        undoBtn.setOnClickListener(v -> undoLastClosedTabs());
+        floatingUndoBanner.addView(undoBtn, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        floatingUndoBanner.setVisibility(VISIBLE);
+        mainHandler.removeCallbacks(hideFloatingUndoRunnable);
+        mainHandler.postDelayed(hideFloatingUndoRunnable, UNDO_BANNER_TIMEOUT_MS);
+    }
+
+    private void hideFloatingUndoBanner() {
+        mainHandler.removeCallbacks(hideFloatingUndoRunnable);
+        if (floatingUndoBanner != null) {
+            floatingUndoBanner.setVisibility(GONE);
+        }
     }
 
     private void navigateTabToHome(BrowserTab tab) {
+        recycleTabThumbnail(tab);
         tab.showingHome = true;
+        tab.pendingRestoreUrl = "";
         tab.waitingForNewPageCommit = false;
         tab.loading = false;
         tab.bubbleVisible = false;
         tab.progress = 100;
         tab.detectedVideos.clear();
-        tab.webView.stopLoading();
-        tab.webView.onPause();
+        if (tab.webView != null) {
+            tab.webView.stopLoading();
+            tab.webView.onPause();
+        }
         hideMenuSheet();
         hideCaptureCard();
         refreshHomeBookmarks();
         syncActiveTabUi();
+        persistTabSession();
+    }
+
+    private void loadRestoredUrlInTab(BrowserTab tab, String targetUrl) {
+        ensureWebView(tab);
+        tab.showingHome = false;
+        tab.hasLoadedPage = true;
+        tab.waitingForNewPageCommit = false;
+        tab.url = targetUrl;
+        tab.loading = true;
+        tab.progress = 15;
+        tab.detectedVideos.clear();
+        tab.webView.onResume();
+        tab.webView.loadUrl(targetUrl);
     }
 
     private void loadInputInTab(BrowserTab tab, String rawInput) {
@@ -1009,10 +1500,13 @@ public final class BrowserWorkspaceView extends LinearLayout {
         if (targetUrl == null) {
             return;
         }
+        ensureWebView(tab);
+        recycleTabThumbnail(tab);
         boolean wasShowingHome = tab.showingHome;
         boolean hadPreviousPage = tab.hasLoadedPage || !tab.url.isBlank();
         tab.showingHome = false;
         tab.hasLoadedPage = true;
+        tab.pendingRestoreUrl = "";
         tab.waitingForNewPageCommit = wasShowingHome && hadPreviousPage;
         tab.url = targetUrl;
         tab.title = "";
@@ -1023,6 +1517,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         hideCaptureCard();
         syncActiveTabUi();
         tab.webView.loadUrl(targetUrl);
+        persistTabSession();
     }
 
     private String resolveUserInputToUrl(String raw) {
@@ -1052,13 +1547,14 @@ public final class BrowserWorkspaceView extends LinearLayout {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    @SuppressWarnings("deprecation")
     private void configureWebView(BrowserTab tab) {
         WebView wv = tab.webView;
         wv.setBackgroundColor(BACKGROUND);
         WebSettings s = wv.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
+        s.setDatabaseEnabled(!tab.incognito);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
         s.setUseWideViewPort(true);
@@ -1068,11 +1564,17 @@ public final class BrowserWorkspaceView extends LinearLayout {
         s.setDisplayZoomControls(false);
         s.setSupportMultipleWindows(true);
         s.setJavaScriptCanOpenWindowsAutomatically(true);
+        if (tab.incognito) {
+            s.setSaveFormData(false);
+            s.setGeolocationEnabled(false);
+            s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+            wv.setSaveEnabled(false);
+        }
         applyUserAgent(tab);
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
-        cookies.setAcceptThirdPartyCookies(wv, true);
+        cookies.setAcceptThirdPartyCookies(wv, !tab.incognito);
 
         wv.addJavascriptInterface(new TabSnifferBridge(tab), VideoSniffer.JS_BRIDGE_NAME);
         wv.setWebViewClient(new WebViewClient() {
@@ -1132,13 +1634,16 @@ public final class BrowserWorkspaceView extends LinearLayout {
                 tab.waitingForNewPageCommit = false;
                 tab.loading = false;
                 tab.progress = 100;
-                if (url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
-                    prefs.recordHistory(tab.title, url);
+                if (!tab.incognito && url != null && !url.isBlank() && !"about:blank".equalsIgnoreCase(url)) {
+                    prefs.recordHistoryAsync(tab.title, url);
+                }
+                if (!tab.incognito) {
+                    persistTabSession();
                 }
                 injectSnifferJs(tab);
                 if (tab == activeTab()) {
                     syncActiveTabUi();
-                } else {
+                } else if (tab.webView != null) {
                     tab.webView.setVisibility(VISIBLE);
                 }
             }
@@ -1203,8 +1708,9 @@ public final class BrowserWorkspaceView extends LinearLayout {
             public void onReceivedTitle(WebView view, String title) {
                 if (title != null && !title.isBlank()) {
                     tab.title = title;
-                    if (!tab.showingHome && !tab.url.isBlank()) {
-                        prefs.recordHistory(title, tab.url);
+                    if (!tab.incognito && !tab.showingHome && !tab.url.isBlank()) {
+                        prefs.recordHistoryAsync(title, tab.url);
+                        persistTabSession();
                     }
                     if (tab == activeTab()) {
                         syncActiveTabUi();
@@ -1217,11 +1723,11 @@ public final class BrowserWorkspaceView extends LinearLayout {
                 WebView.HitTestResult hit = view.getHitTestResult();
                 String extra = hit != null ? hit.getExtra() : null;
                 if (extra != null && (extra.startsWith("http://") || extra.startsWith("https://"))) {
-                    createNewTab(extra, true);
+                    createNewTab(extra, true, tab.incognito);
                     return true;
                 }
                 // Handle JS window.open() in a new tab cleanly
-                BrowserTab newTab = createNewTab(null, true);
+                BrowserTab newTab = createNewTab(null, true, tab.incognito);
                 newTab.showingHome = false;
                 syncActiveTabUi();
                 if (resultMsg != null && resultMsg.obj instanceof WebView.WebViewTransport transport) {
@@ -1245,8 +1751,11 @@ public final class BrowserWorkspaceView extends LinearLayout {
     }
 
     private void applyUserAgent(BrowserTab tab) {
+        if (tab == null || tab.webView == null) {
+            return;
+        }
         WebSettings s = tab.webView.getSettings();
-        String ua = prefs.isDesktopUa()
+        String ua = tab.desktopMode
                 ? DESKTOP_UA
                 : VideoSniffer.cleanMobileUserAgent(WebSettings.getDefaultUserAgent(context));
         tab.userAgent = ua;
@@ -1268,7 +1777,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
     }
 
     private void injectSnifferJs(BrowserTab tab) {
-        if (tab == null || tab.showingHome) {
+        if (tab == null || tab.showingHome || tab.webView == null) {
             return;
         }
         try {
@@ -1282,9 +1791,11 @@ public final class BrowserWorkspaceView extends LinearLayout {
             return candidate;
         }
         String liveUrl = null;
-        try {
-            liveUrl = tab.webView.getUrl();
-        } catch (Exception ignored) {
+        if (tab.webView != null) {
+            try {
+                liveUrl = tab.webView.getUrl();
+            } catch (Exception ignored) {
+            }
         }
         String mainPage = (liveUrl != null && !liveUrl.isBlank() && !"about:blank".equalsIgnoreCase(liveUrl))
                 ? liveUrl.trim()
@@ -1345,8 +1856,14 @@ public final class BrowserWorkspaceView extends LinearLayout {
             return;
         }
         homeView.setVisibility(tab.showingHome ? VISIBLE : GONE);
+        if (tab.showingHome) {
+            updateHomeIncognitoStyle(tab.incognito);
+            refreshHomeBookmarks();
+        }
         webContainer.setVisibility(tab.showingHome ? GONE : VISIBLE);
-        tab.webView.setVisibility((!tab.showingHome && tab.waitingForNewPageCommit) ? INVISIBLE : VISIBLE);
+        if (tab.webView != null) {
+            tab.webView.setVisibility((!tab.showingHome && tab.waitingForNewPageCommit) ? INVISIBLE : VISIBLE);
+        }
         captureBubble.setVisibility((!tab.showingHome && tab.bubbleVisible) ? VISIBLE : GONE);
 
         syncTopAddressBar(tab);
@@ -1354,7 +1871,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
         updateCaptureBubbleState();
 
         boolean canBack = !tab.showingHome;
-        boolean canFwd = (!tab.showingHome && tab.webView.canGoForward())
+        boolean canFwd = (!tab.showingHome && tab.webView != null && tab.webView.canGoForward())
                 || (tab.showingHome && !tab.url.isBlank());
         String displayLabel = tab.showingHome
                 ? ""
@@ -1391,7 +1908,8 @@ public final class BrowserWorkspaceView extends LinearLayout {
         if (topOmniboxReloadBtn != null && !tab.showingHome && topOmniboxInput != null && !topOmniboxInput.hasFocus()) {
             boolean isLoading = tab.loading && tab.progress < 100;
             topOmniboxReloadBtn.setImageDrawable(new ControlIcon(
-                    context, isLoading ? Symbol.CLOSE : Symbol.RETRY, TOP_HINT, 16));
+                    context, isLoading ? Symbol.CLOSE : Symbol.RETRY,
+                    tab.incognito ? INCOGNITO_HINT : TOP_HINT, 16));
         }
     }
 
@@ -1516,6 +2034,9 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
     private void hideCaptureCard() {
         captureCardVisible = false;
+        captureCardScrollView = null;
+        captureKeepBtn = null;
+        captureKeepPlayBtn = null;
         if (captureCardHost != null) {
             captureCardHost.removeAllViews();
             captureCardHost.setVisibility(GONE);
@@ -1523,6 +2044,10 @@ public final class BrowserWorkspaceView extends LinearLayout {
     }
 
     private void renderCaptureCardContent(BrowserTab tab) {
+        int prevScrollY = captureCardScrollView != null ? captureCardScrollView.getScrollY() : 0;
+        captureCardScrollView = null;
+        captureKeepBtn = null;
+        captureKeepPlayBtn = null;
         captureCardHost.removeAllViews();
 
         LinearLayout card = column(context);
@@ -1570,6 +2095,11 @@ public final class BrowserWorkspaceView extends LinearLayout {
                 list.addView(item, itemLp);
             }
             scroll.addView(list, new FrameLayout.LayoutParams(MATCH, WRAP));
+            captureCardScrollView = scroll;
+            if (prevScrollY > 0) {
+                final int restoreY = prevScrollY;
+                scroll.post(() -> scroll.scrollTo(0, restoreY));
+            }
             LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
                     MATCH, tab.detectedVideos.size() > 3 ? dp(context, 210) : WRAP);
             scrollLp.topMargin = dp(context, 10);
@@ -1606,25 +2136,21 @@ public final class BrowserWorkspaceView extends LinearLayout {
             discardBtn.setOnClickListener(v -> hideCaptureCard());
             actions.addView(discardBtn, new LinearLayout.LayoutParams(0, dp(context, 38), 0.9f));
 
-            int selectedCount = countCardSelected(tab);
             Button keepBtn = button(context, R.string.overlay_keep, true);
-            keepBtn.setText(selectedCount > 1
-                    ? context.getString(R.string.overlay_keep_count, selectedCount)
-                    : context.getString(R.string.overlay_keep));
-            keepBtn.setEnabled(selectedCount > 0);
-            keepBtn.setAlpha(selectedCount > 0 ? 1f : 0.45f);
             keepBtn.setOnClickListener(v -> commitSelectedVideos(tab, false));
             LinearLayout.LayoutParams keepLp = new LinearLayout.LayoutParams(0, dp(context, 38), 1.1f);
             keepLp.setMarginStart(dp(context, 8));
             actions.addView(keepBtn, keepLp);
 
             Button keepPlayBtn = button(context, R.string.browser_keep_and_play, false);
-            keepPlayBtn.setEnabled(selectedCount > 0);
-            keepPlayBtn.setAlpha(selectedCount > 0 ? 1f : 0.45f);
             keepPlayBtn.setOnClickListener(v -> commitSelectedVideos(tab, true));
             LinearLayout.LayoutParams kpLp = new LinearLayout.LayoutParams(0, dp(context, 38), 1.1f);
             kpLp.setMarginStart(dp(context, 8));
             actions.addView(keepPlayBtn, kpLp);
+
+            captureKeepBtn = keepBtn;
+            captureKeepPlayBtn = keepPlayBtn;
+            updateCaptureCardButtons(tab);
         }
         card.addView(actions, new LinearLayout.LayoutParams(MATCH, WRAP));
 
@@ -1636,25 +2162,45 @@ public final class BrowserWorkspaceView extends LinearLayout {
         captureCardHost.addView(card, cardLp);
     }
 
+    private void bindCaptureHitRowSelection(LinearLayout item, TextView check, boolean selected) {
+        item.setBackground(shape(context,
+                selected ? ACCENT_SOFT : SURFACE_SUBTLE,
+                14,
+                selected ? ACCENT : 0));
+        check.setTextColor(selected ? ON_ACCENT : SECONDARY);
+        check.setText(selected ? "✓" : "");
+        check.setBackground(shape(context,
+                selected ? ACCENT : PANEL,
+                11,
+                selected ? 0 : BORDER));
+    }
+
+    private void updateCaptureCardButtons(BrowserTab tab) {
+        int selectedCount = countCardSelected(tab);
+        if (captureKeepBtn != null) {
+            captureKeepBtn.setText(selectedCount > 1
+                    ? context.getString(R.string.overlay_keep_count, selectedCount)
+                    : context.getString(R.string.overlay_keep));
+            captureKeepBtn.setEnabled(selectedCount > 0);
+            captureKeepBtn.setAlpha(selectedCount > 0 ? 1f : 0.45f);
+        }
+        if (captureKeepPlayBtn != null) {
+            captureKeepPlayBtn.setEnabled(selectedCount > 0);
+            captureKeepPlayBtn.setAlpha(selectedCount > 0 ? 1f : 0.45f);
+        }
+    }
+
     private View buildCaptureHitRow(BrowserTab tab, VideoSource src) {
         boolean selected = cardSelectedIds.contains(src.id);
         boolean alreadySaved = playlistStore.containsUri(src.uri);
 
         LinearLayout item = row(context);
         item.setPadding(dp(context, 10), dp(context, 9), dp(context, 10), dp(context, 9));
-        item.setBackground(shape(context,
-                selected ? ACCENT_SOFT : SURFACE_SUBTLE,
-                14,
-                selected ? ACCENT : 0));
 
         TextView check = text(context, 12, selected ? ON_ACCENT : SECONDARY);
         check.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         check.setGravity(Gravity.CENTER);
-        check.setText(selected ? "✓" : "");
-        check.setBackground(shape(context,
-                selected ? ACCENT : PANEL,
-                11,
-                selected ? 0 : BORDER));
+        bindCaptureHitRowSelection(item, check, selected);
         LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(dp(context, 22), dp(context, 22));
         checkLp.setMarginEnd(dp(context, 10));
         item.addView(check, checkLp);
@@ -1698,12 +2244,16 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
         item.addView(info, new LinearLayout.LayoutParams(0, WRAP, 1f));
         item.setOnClickListener(v -> {
+            boolean nowSelected;
             if (cardSelectedIds.contains(src.id)) {
                 cardSelectedIds.remove(src.id);
+                nowSelected = false;
             } else {
                 cardSelectedIds.add(src.id);
+                nowSelected = true;
             }
-            renderCaptureCardContent(tab);
+            bindCaptureHitRowSelection(item, check, nowSelected);
+            updateCaptureCardButtons(tab);
         });
         return item;
     }
@@ -1742,6 +2292,8 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
     private void showTabSheet() {
         hideCaptureCard();
+        hideFloatingUndoBanner();
+        captureTabThumbnail(activeTab());
         tabSheetHost.removeAllViews();
 
         LinearLayout sheet = column(context);
@@ -1756,13 +2308,53 @@ public final class BrowserWorkspaceView extends LinearLayout {
         title.setText(context.getString(R.string.browser_tabs_count, tabs.size()));
         header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
+        Button newIncogBtn = button(context, R.string.browser_new_incognito_short, false);
+        newIncogBtn.setTextColor(ON_ACCENT);
+        newIncogBtn.setBackground(new RippleDrawable(ColorStateList.valueOf(0x28ffffff),
+                shape(context, INCOGNITO_BADGE_BG, 20, 0), null));
+        newIncogBtn.setOnClickListener(v -> {
+            hideTabSheet();
+            createNewIncognitoTab(null, true);
+        });
+        LinearLayout.LayoutParams incogLp = new LinearLayout.LayoutParams(WRAP, dp(context, 32));
+        incogLp.setMarginEnd(dp(context, 6));
+        header.addView(newIncogBtn, incogLp);
+
         Button newTabBtn = button(context, R.string.browser_new_tab, true);
         newTabBtn.setOnClickListener(v -> {
             hideTabSheet();
-            createNewTab(null, true);
+            createNewTab(null, true, false);
         });
         header.addView(newTabBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 32)));
         sheet.addView(header, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Lightweight inline Undo-Close bar when recent normal tab(s) were closed
+        if (!lastClosedBatch.isEmpty()) {
+            LinearLayout undoBar = row(context);
+            undoBar.setGravity(Gravity.CENTER_VERTICAL);
+            undoBar.setBackground(shape(context, 0xff202634, 12, 0));
+            undoBar.setPadding(dp(context, 12), dp(context, 8), dp(context, 8), dp(context, 8));
+
+            TextView undoMsg = text(context, 12, ON_ACCENT);
+            undoMsg.setSingleLine();
+            undoMsg.setEllipsize(TextUtils.TruncateAt.END);
+            undoMsg.setText(formatUndoClosedMessage());
+            undoBar.addView(undoMsg, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+            TextView undoAction = text(context, 12, 0xff8ab4ff);
+            undoAction.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            undoAction.setText(R.string.browser_tabs_undo_action);
+            undoAction.setPadding(dp(context, 10), dp(context, 4), dp(context, 6), dp(context, 4));
+            undoAction.setOnClickListener(v -> {
+                undoLastClosedTabs();
+                hideTabSheet();
+            });
+            undoBar.addView(undoAction, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+            LinearLayout.LayoutParams undoLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            undoLp.topMargin = dp(context, 10);
+            sheet.addView(undoBar, undoLp);
+        }
 
         ScrollView scroll = new ScrollView(context);
         LinearLayout grid = column(context);
@@ -1790,9 +2382,32 @@ public final class BrowserWorkspaceView extends LinearLayout {
         }
         scroll.addView(grid, new FrameLayout.LayoutParams(MATCH, WRAP));
         LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                MATCH, tabs.size() > 4 ? dp(context, 330) : WRAP);
+                MATCH, tabs.size() > 4 ? dp(context, 310) : WRAP);
         scLp.topMargin = dp(context, 12);
         sheet.addView(scroll, scLp);
+
+        if (hasClosableNormalTabs()) {
+            View footerDiv = divider(context);
+            LinearLayout.LayoutParams fdLp = new LinearLayout.LayoutParams(MATCH, dp(context, 1));
+            fdLp.topMargin = dp(context, 10);
+            fdLp.bottomMargin = dp(context, 8);
+            sheet.addView(footerDiv, fdLp);
+
+            TextView closeAllNormal = text(context, 12, NEGATIVE_TEXT);
+            closeAllNormal.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            closeAllNormal.setGravity(Gravity.CENTER);
+            closeAllNormal.setText(R.string.browser_tabs_close_all_normal);
+            closeAllNormal.setPadding(dp(context, 12), dp(context, 8), dp(context, 12), dp(context, 8));
+            closeAllNormal.setBackground(new RippleDrawable(ColorStateList.valueOf(0x18d63b3b),
+                    shape(context, NEGATIVE_BG, 12, 0), null));
+            closeAllNormal.setOnClickListener(v -> {
+                closeAllNormalTabs();
+                if (tabSheetHost.getVisibility() == VISIBLE) {
+                    showTabSheet();
+                }
+            });
+            sheet.addView(closeAllNormal, new LinearLayout.LayoutParams(MATCH, WRAP));
+        }
 
         FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
                 Math.min(dp(context, 344), Math.max(dp(context, 280), contentStage.getWidth() - dp(context, 28))),
@@ -1808,14 +2423,31 @@ public final class BrowserWorkspaceView extends LinearLayout {
         BrowserTab t = tabs.get(idx);
         boolean current = idx == activeTabIndex;
         boolean onPage = !t.showingHome && !t.url.isBlank();
+        boolean hasThumb = onPage && t.thumbnail != null && !t.thumbnail.isRecycled();
+
+        int cardBg;
+        int cardBorder;
+        if (t.incognito) {
+            cardBg = current ? INCOGNITO_CARD_ACTIVE_BG : INCOGNITO_CARD_BG;
+            cardBorder = current ? INCOGNITO_ACCENT : INCOGNITO_CARD_BORDER;
+        } else {
+            cardBg = current ? ACCENT_SOFT : SURFACE_SUBTLE;
+            cardBorder = current ? ACCENT : 0;
+        }
 
         LinearLayout card = column(context);
-        card.setBackground(shape(context, current ? ACCENT_SOFT : SURFACE_SUBTLE, 14, current ? ACCENT : 0));
+        card.setBackground(shape(context, cardBg, 14, cardBorder));
         card.setClipToOutline(true);
 
         FrameLayout thumb = new FrameLayout(context);
-        if (onPage) {
-            thumb.setBackgroundColor(TAB_THUMB_COLORS[idx % TAB_THUMB_COLORS.length]);
+        if (hasThumb) {
+            ImageView preview = new ImageView(context);
+            preview.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            preview.setImageBitmap(t.thumbnail);
+            preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            thumb.addView(preview, new FrameLayout.LayoutParams(MATCH, MATCH));
+        } else if (onPage) {
+            thumb.setBackgroundColor(t.incognito ? 0xff2d2246 : TAB_THUMB_COLORS[idx % TAB_THUMB_COLORS.length]);
             String label = t.title.isBlank() ? formatDisplayHost(t.url) : t.title;
             TextView letter = text(context, 22, ON_ACCENT);
             letter.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
@@ -1823,7 +2455,7 @@ public final class BrowserWorkspaceView extends LinearLayout {
             letter.setText(label.isEmpty() ? "W" : label.substring(0, 1).toUpperCase(Locale.ROOT));
             thumb.addView(letter, new FrameLayout.LayoutParams(MATCH, MATCH));
         } else {
-            thumb.setBackgroundColor(PANEL);
+            thumb.setBackgroundColor(t.incognito ? INCOGNITO_HOME_BG : PANEL);
             ImageView logo = new ImageView(context);
             logo.setImageResource(R.drawable.ic_duoniao_logo);
             logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -1831,11 +2463,32 @@ public final class BrowserWorkspaceView extends LinearLayout {
             thumb.addView(logo, new FrameLayout.LayoutParams(dp(context, 30), dp(context, 30), Gravity.CENTER));
         }
 
+        if (t.incognito) {
+            TextView incogPill = text(context, 9, ON_ACCENT);
+            incogPill.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            incogPill.setText(R.string.browser_incognito_badge);
+            incogPill.setPadding(dp(context, 6), dp(context, 2), dp(context, 6), dp(context, 2));
+            incogPill.setBackground(shape(context, INCOGNITO_BADGE_BG, 8, 0));
+            FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.START);
+            pillLp.topMargin = dp(context, 5);
+            pillLp.setMarginStart(dp(context, 5));
+            thumb.addView(incogPill, pillLp);
+        } else if (onPage && !t.pendingRestoreUrl.isBlank()) {
+            TextView lazyPill = text(context, 9, ON_ACCENT);
+            lazyPill.setText(R.string.browser_tabs_lazy_hint);
+            lazyPill.setPadding(dp(context, 6), dp(context, 2), dp(context, 6), dp(context, 2));
+            lazyPill.setBackground(shape(context, 0x88000000, 8, 0));
+            FrameLayout.LayoutParams lazyLp = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM | Gravity.START);
+            lazyLp.bottomMargin = dp(context, 5);
+            lazyLp.setMarginStart(dp(context, 5));
+            thumb.addView(lazyPill, lazyLp);
+        }
+
         if (onPage && t.loading && t.progress < 100) {
             ProgressBar line = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
             line.setMax(100);
             line.setProgress(Math.max(8, t.progress));
-            line.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            line.setProgressTintList(ColorStateList.valueOf(t.incognito ? INCOGNITO_ACCENT : ACCENT));
             line.setProgressBackgroundTintList(ColorStateList.valueOf(0x33000000));
             thumb.addView(line, new FrameLayout.LayoutParams(MATCH, dp(context, 3), Gravity.BOTTOM));
         }
@@ -1857,17 +2510,17 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
         LinearLayout info = column(context);
         info.setPadding(dp(context, 9), dp(context, 7), dp(context, 9), dp(context, 9));
-        TextView tabTitle = text(context, 11, FOREGROUND);
+        TextView tabTitle = text(context, 11, t.incognito ? INCOGNITO_FG : FOREGROUND);
         tabTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         tabTitle.setSingleLine();
         tabTitle.setEllipsize(TextUtils.TruncateAt.END);
         tabTitle.setText(t.showingHome
-                ? context.getString(R.string.browser_new_tab)
+                ? context.getString(t.incognito ? R.string.browser_tab_incognito_label : R.string.browser_new_tab)
                 : (t.title.isBlank() ? formatDisplayHost(t.url) : t.title));
         info.addView(tabTitle, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         if (onPage) {
-            TextView sub = text(context, 10, SECONDARY);
+            TextView sub = text(context, 10, t.incognito ? INCOGNITO_HINT : SECONDARY);
             sub.setSingleLine();
             sub.setEllipsize(TextUtils.TruncateAt.END);
             String host = formatDisplayHost(t.url);
@@ -1961,6 +2614,10 @@ public final class BrowserWorkspaceView extends LinearLayout {
 
         addMenuRow(sheet, Symbol.HISTORY, context.getString(R.string.browser_history),
                 null, null, -1, false, true, () -> callbacks.onOpenSettingsRequested(true));
+
+        addMenuRow(sheet, Symbol.LOCK, context.getString(R.string.browser_new_incognito_tab),
+                context.getString(R.string.browser_incognito_banner_hint),
+                null, -1, false, true, () -> createNewIncognitoTab(null, true));
 
         addMenuSeparator(sheet);
 

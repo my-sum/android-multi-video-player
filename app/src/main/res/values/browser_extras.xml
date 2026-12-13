@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Incognito browsing -->
+    <string name="browser_new_incognito_tab">新建无痕标签</string>
+    <string name="browser_new_incognito_short">+ 无痕</string>
+    <string name="browser_incognito_badge">无痕</string>
+    <string name="browser_incognito_banner_hint">无痕模式：不记录浏览历史与标签会话</string>
+    <string name="browser_incognito_home_title">无痕浏览</string>
+    <string name="browser_incognito_home_subtitle">当前标签不记录浏览历史、表单数据与标签会话；关闭最后一个无痕标签后将自动清理临时无痕状态。</string>
+    <string name="browser_incognito_omnibox_hint">无痕搜索或输入网址</string>
+    <string name="browser_incognito_closed_cleaned">已关闭全部无痕标签并清理无痕临时状态</string>
+    <string name="browser_tab_incognito_label">无痕标签</string>
+
+    <!-- Tab session, close all & undo -->
+    <string name="browser_tabs_close_all_normal">关闭全部普通标签</string>
+    <string name="browser_tabs_closed_undo_msg">已关闭「%1$s」</string>
+    <string name="browser_tabs_closed_many_undo_msg">已关闭 %1$d 个标签</string>
+    <string name="browser_tabs_undo_action">撤销关闭</string>
+    <string name="browser_tabs_lazy_hint">点击加载</string>
+
+    <!-- Clear browsing data center -->
+    <string name="browser_clear_data_title">清除浏览数据</string>
+    <string name="browser_clear_data_summary">Cookie、缓存、存储与历史</string>
+    <string name="browser_clear_data_cookies">WebView Cookie（将退出网页登录）</string>
+    <string name="browser_clear_data_cache">网页缓存文件</string>
+    <string name="browser_clear_data_storage">网站本地存储（LocalStorage / IndexedDB）</string>
+    <string name="browser_clear_data_history">浏览历史记录</string>
+    <string name="browser_clear_data_confirm">立即清除</string>
+    <string name="browser_clear_data_none_selected">请至少勾选一项要清除的数据</string>
+    <string name="browser_clear_data_done">已清除：%1$s</string>
+    <string name="browser_clear_data_item_cookies">Cookie</string>
+    <string name="browser_clear_data_item_cache">网页缓存</string>
+    <string name="browser_clear_data_item_storage">本地存储</string>
+    <string name="browser_clear_data_item_history">浏览历史</string>
+</resources>

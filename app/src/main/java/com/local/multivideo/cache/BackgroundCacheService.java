@@ -69,6 +69,7 @@ public final class BackgroundCacheService extends Service {
     private static final int MAX_REDIRECTS = 6;
     private static final long MIN_FREE_SPACE_BYTES = 200L * 1024L * 1024L;
     private static final long REFRESH_WAIT_SECONDS = 15L;
+    private static final long PROGRESS_DB_THROTTLE_MS = 500L;
 
     private static volatile BackgroundCacheService runningInstance;
 
@@ -418,6 +419,7 @@ public final class BackgroundCacheService extends Service {
 
             long downloaded = existingBytes;
             long lastReportMs = 0L;
+            boolean dirtyProgress = false;
             try (InputStream in = conn.getInputStream();
                  RandomAccessFile out = new RandomAccessFile(partFile, "rw")) {
                 if (append) {
@@ -431,9 +433,11 @@ public final class BackgroundCacheService extends Service {
                     checkAbortConditions(cacheKey, allowCellular, cancelled);
                     out.write(buffer, 0, read);
                     downloaded += read;
+                    dirtyProgress = true;
                     long now = System.currentTimeMillis();
-                    if (now - lastReportMs >= 400L) {
+                    if (now - lastReportMs >= PROGRESS_DB_THROTTLE_MS) {
                         lastReportMs = now;
+                        dirtyProgress = false;
                         int pct = totalBytes > 0 ? (int) Math.min(99L, (downloaded * 100L) / totalBytes) : 0;
                         activeDisplayTitle = source.title;
                         activeDisplayProgress = pct;
@@ -442,6 +446,13 @@ public final class BackgroundCacheService extends Service {
                         updateProgressNotification(false);
                     }
                 }
+            } catch (Exception ex) {
+                if (dirtyProgress && downloaded > 0L) {
+                    int pct = totalBytes > 0 ? (int) Math.min(99L, (downloaded * 100L) / totalBytes) : 0;
+                    cacheStore.updateProgressSnapshot(cacheKey, finalFile.getAbsolutePath(), false,
+                            pct, downloaded, totalBytes);
+                }
+                throw ex;
             }
 
             if (downloaded <= 0L) {
@@ -503,6 +514,8 @@ public final class BackgroundCacheService extends Service {
         int totalItems = parsed.resources.size();
         AtomicInteger completedItems = new AtomicInteger(0);
         AtomicLong downloadedBytes = new AtomicLong(0L);
+        AtomicLong lastProgressDbWriteMs = new AtomicLong(0L);
+        AtomicBoolean progressDirty = new AtomicBoolean(false);
         AtomicReference<Exception> firstError = new AtomicReference<>();
         AtomicBoolean localAbort = new AtomicBoolean(false);
 
@@ -527,8 +540,15 @@ public final class BackgroundCacheService extends Service {
                         int pct = Math.min(99, (done * 100) / totalItems);
                         activeDisplayTitle = source.title;
                         activeDisplayProgress = pct;
-                        cacheStore.updateProgress(cacheKey, indexFile.getAbsolutePath(), true,
-                                pct, downloadedBytes.get(), -1L);
+                        progressDirty.set(true);
+                        long now = System.currentTimeMillis();
+                        long prevWrite = lastProgressDbWriteMs.get();
+                        if ((now - prevWrite >= PROGRESS_DB_THROTTLE_MS || done == totalItems)
+                                && lastProgressDbWriteMs.compareAndSet(prevWrite, now)) {
+                            progressDirty.set(false);
+                            cacheStore.updateProgress(cacheKey, indexFile.getAbsolutePath(), true,
+                                    pct, downloadedBytes.get(), -1L);
+                        }
                         updateProgressNotification(false);
                     } catch (Exception ex) {
                         if (firstError.compareAndSet(null, ex)) {
@@ -549,9 +569,23 @@ public final class BackgroundCacheService extends Service {
 
         Exception err = firstError.get();
         if (err != null) {
+            if (progressDirty.getAndSet(false) && completedItems.get() > 0) {
+                int pct = Math.min(99, (completedItems.get() * 100) / totalItems);
+                cacheStore.updateProgressSnapshot(cacheKey, indexFile.getAbsolutePath(), true,
+                        pct, downloadedBytes.get(), -1L);
+            }
             throw err;
         }
-        checkAbortConditions(cacheKey, allowCellular, cancelled);
+        try {
+            checkAbortConditions(cacheKey, allowCellular, cancelled);
+        } catch (CancelledException abortEx) {
+            if (progressDirty.getAndSet(false) && completedItems.get() > 0) {
+                int pct = Math.min(99, (completedItems.get() * 100) / totalItems);
+                cacheStore.updateProgressSnapshot(cacheKey, indexFile.getAbsolutePath(), true,
+                        pct, downloadedBytes.get(), -1L);
+            }
+            throw abortEx;
+        }
 
         File indexTmp = new File(hlsDir, "index.m3u8.tmp");
         try (FileOutputStream fos = new FileOutputStream(indexTmp)) {

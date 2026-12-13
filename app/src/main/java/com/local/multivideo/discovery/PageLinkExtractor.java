@@ -6,13 +6,13 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Pluggable strategy interface for extracting navigable child links from a webpage.
+ * Pluggable strategy interface for extracting navigable child links (and direct video signals)
+ * from a webpage.
  *
- * <p>V1 ships with {@link HttpHtmlLinkExtractor} for standard HTTP/HTML pages.
- * Future extensions can plug into {@link LinkExtractorRegistry} without modifying callers:
+ * <p>Registered in {@link LinkExtractorRegistry}:
  * <ul>
- *   <li>TODO: WebViewJsLinkExtractor — render JS-driven SPA / infinite-scroll pages offscreen.</li>
- *   <li>TODO: SiteRuleLinkExtractor — domain-specific selectors or JSON API extractors.</li>
+ *   <li>{@link HttpHtmlLinkExtractor} — fast HTTP/HTML extractor with JSON/script/cluster analysis.</li>
+ *   <li>{@link WebViewJsLinkExtractor} — offscreen WebView fallback for SPA / JS-rendered / protected pages.</li>
  * </ul>
  */
 public interface PageLinkExtractor {
@@ -22,14 +22,33 @@ public interface PageLinkExtractor {
         public final List<ExtractedLink> links;
         public final String extractorName;
         public final boolean jsRenderedLikely;
+        public final int httpStatus;
+        public final boolean antiBotDetected;
+        public final boolean hasDirectVideoSignal;
+        public final List<String> directVideoUrls;
 
         public Result(String finalUrl, String pageTitle, List<ExtractedLink> links,
                       String extractorName, boolean jsRenderedLikely) {
+            this(finalUrl, pageTitle, links, extractorName, jsRenderedLikely,
+                    200, false, false, Collections.emptyList());
+        }
+
+        public Result(String finalUrl, String pageTitle, List<ExtractedLink> links,
+                      String extractorName, boolean jsRenderedLikely,
+                      int httpStatus, boolean antiBotDetected,
+                      boolean hasDirectVideoSignal, List<String> directVideoUrls) {
             this.finalUrl = finalUrl == null ? "" : finalUrl.trim();
             this.pageTitle = pageTitle == null ? "" : pageTitle.trim();
             this.links = links == null ? Collections.emptyList() : Collections.unmodifiableList(links);
             this.extractorName = extractorName == null ? "" : extractorName;
             this.jsRenderedLikely = jsRenderedLikely;
+            this.httpStatus = httpStatus;
+            this.antiBotDetected = antiBotDetected;
+            this.hasDirectVideoSignal = hasDirectVideoSignal
+                    || (directVideoUrls != null && !directVideoUrls.isEmpty());
+            this.directVideoUrls = directVideoUrls == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(directVideoUrls);
         }
     }
 

@@ -36,12 +36,13 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "category_archive.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
 
     private static final String TABLE_CATEGORIES = "categories";
     private static final String TABLE_VIDEOS = "archived_videos";
 
     private static volatile CategoryArchiveStore instance;
+    private final Context appContext;
     private final Set<Listener> listeners = new CopyOnWriteArraySet<>();
 
     public static CategoryArchiveStore get(Context context) {
@@ -57,6 +58,7 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
 
     private CategoryArchiveStore(Context context) {
         super(context, DB_NAME, null, DB_VERSION);
+        this.appContext = context.getApplicationContext();
     }
 
     public void addListener(Listener listener) {
@@ -72,6 +74,12 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_CATEGORIES + " ("
                 + "id TEXT PRIMARY KEY, "
@@ -81,6 +89,8 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
                 + "sort_order INTEGER NOT NULL DEFAULT 0, "
                 + "created_at INTEGER NOT NULL, "
                 + "updated_at INTEGER NOT NULL)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_categories_sort ON " + TABLE_CATEGORIES
+                + " (sort_order ASC, created_at ASC)");
 
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_VIDEOS + " ("
                 + "id TEXT PRIMARY KEY, "
@@ -93,6 +103,8 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
                 + "UNIQUE(category_id, dedupe_key))");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_cat_time ON " + TABLE_VIDEOS
                 + " (category_id, archived_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_time ON " + TABLE_VIDEOS
+                + " (archived_at DESC)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_page_key ON " + TABLE_VIDEOS
                 + " (page_url_key)");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_archive_media_key ON " + TABLE_VIDEOS
@@ -324,12 +336,13 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
             } catch (JSONException ignored) {
                 return Collections.emptyList();
             }
+            long durationMs = LibraryMetadataHelper.readKnownDurationMs(appContext, source);
             SQLiteDatabase db = getWritableDatabase();
             long now = System.currentTimeMillis();
             db.beginTransaction();
             try {
                 for (VideoCategory category : categories) {
-                    String matchedKw = category.findMatchingKeyword(source.title);
+                    String matchedKw = category.findMatchingKeyword(source, durationMs);
                     if (matchedKw == null) {
                         continue;
                     }
@@ -392,7 +405,9 @@ public final class CategoryArchiveStore extends SQLiteOpenHelper {
                 for (VideoSource source : sources) {
                     String key = dedupeKeyOf(source);
                     if (key.isEmpty()) continue;
-                    String keyword = requireTitleMatch ? category.matchTitle(source.title) : "";
+                    String keyword = requireTitleMatch
+                            ? category.matchSource(source, LibraryMetadataHelper.readKnownDurationMs(appContext, source))
+                            : "";
                     if (keyword != null && insertVideoLocked(db, categoryId, key,
                             pageKeyOf(source.pageUrl), source.toJson().toString(),
                             keyword, System.currentTimeMillis())) {

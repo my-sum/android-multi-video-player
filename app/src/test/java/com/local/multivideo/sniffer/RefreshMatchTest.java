@@ -114,4 +114,20 @@ public class RefreshMatchTest {
         assertEquals(2, RefreshMatch.selectCandidate(original, hits));
         assertEquals(1, RefreshMatch.selectCandidate(original, hits, Set.of("https://cdn.site.com/v/1.m3u8?token=live")));
     }
+
+    @Test public void extractMatchHintAndSeedResolveDisambiguateMultiVideoPages() {
+        assertEquals("ep02_1080p.mp4",
+                RefreshMatch.extractMatchHint("https://cdn.site.com/a1b2c3d4e5f6a7b8/ep02_1080p.mp4?token=xyz"));
+        assertEquals("episode_03",
+                RefreshMatch.extractMatchHint("https://cdn.site.com/hls/episode_03/index.m3u8?sign=abc"));
+
+        List<RefreshMatch.Candidate> hits = List.of(
+                new RefreshMatch.Candidate("https://ads.doubleclick.net/preroll/ad.mp4", "ad", "MP4", true, true),
+                new RefreshMatch.Candidate("https://cdn.site.com/hls/episode_02/index.m3u8?t=1", "fp2", "HLS", false, true),
+                new RefreshMatch.Candidate("https://cdn.site.com/hls/episode_03/index.m3u8?t=2", "fp3", "HLS", false, true)
+        );
+        assertEquals(2, RefreshMatch.selectForSeedResolve("episode_03", "HLS", hits, Set.of()));
+        // Without hint, falls back to primary playable non-ad HLS stream rather than failing.
+        assertEquals(1, RefreshMatch.selectForSeedResolve(null, "HLS", hits, Set.of()));
+    }
 }

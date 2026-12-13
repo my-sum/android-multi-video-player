@@ -49,6 +49,7 @@ final class BrowserPrefsStore {
     private static final String KEY_AD_BLOCK = "ad_block";
     private static final String KEY_BUBBLE_X = "bubble_x_ratio";
     private static final String KEY_BUBBLE_Y = "bubble_y_ratio";
+    private static final String KEY_TAB_SESSION = "tab_session_v1";
 
     private final SharedPreferences prefs;
     private final BrowserHistoryStore historyStore;
@@ -212,34 +213,76 @@ final class BrowserPrefsStore {
         historyStore.record(title, url);
     }
 
+    void recordHistoryAsync(String title, String url) {
+        historyStore.recordAsync(title, url);
+    }
+
     void removeHistory(String url) {
         historyStore.remove(url);
+    }
+
+    void removeHistoryAsync(String url, Runnable onDone) {
+        BrowserHistoryStore.runAsync(() -> {
+            historyStore.remove(url);
+            if (onDone != null) {
+                onDone.run();
+            }
+        });
     }
 
     void clearHistory() {
         historyStore.clear();
     }
 
+    void clearHistoryAsync(Runnable onDone) {
+        BrowserHistoryStore.runAsync(() -> {
+            historyStore.clear();
+            if (onDone != null) {
+                onDone.run();
+            }
+        });
+    }
+
+    void runHistoryIoAsync(Runnable task) {
+        BrowserHistoryStore.runAsync(task);
+    }
+
+    void saveTabSession(List<TabSessionCodec.TabRecord> tabs, int activeIndex) {
+        String encoded = TabSessionCodec.encode(tabs, activeIndex);
+        prefs.edit().putString(KEY_TAB_SESSION, encoded).apply();
+    }
+
+    TabSessionCodec.TabSession loadTabSession() {
+        String raw = prefs.getString(KEY_TAB_SESSION, null);
+        return TabSessionCodec.decode(raw);
+    }
+
+    void clearTabSession() {
+        prefs.edit().remove(KEY_TAB_SESSION).apply();
+    }
+
     private void migrateLegacyHistoryIfNeeded() {
-        String raw = prefs.getString(KEY_HISTORY_LEGACY, null);
+        final String raw = prefs.getString(KEY_HISTORY_LEGACY, null);
         if (raw == null || raw.isBlank()) {
             return;
         }
-        try {
-            JSONArray array = new JSONArray(raw);
-            for (int i = array.length() - 1; i >= 0; i--) {
-                JSONObject obj = array.optJSONObject(i);
-                if (obj == null) {
-                    continue;
-                }
-                String url = obj.optString("url", "");
-                if (!url.isBlank()) {
-                    historyStore.record(obj.optString("title", ""), url, obj.optLong("visitedAt", 0L));
-                }
-            }
-        } catch (JSONException ignored) {
-        }
         prefs.edit().remove(KEY_HISTORY_LEGACY).apply();
+        BrowserHistoryStore.runAsync(() -> {
+            try {
+                JSONArray array = new JSONArray(raw);
+                for (int i = array.length() - 1; i >= 0; i--) {
+                    JSONObject obj = array.optJSONObject(i);
+                    if (obj == null) {
+                        continue;
+                    }
+                    String url = obj.optString("url", "");
+                    if (!url.isBlank()) {
+                        historyStore.record(obj.optString("title", ""), url, obj.optLong("visitedAt", 0L));
+                    }
+                }
+            } catch (JSONException ignored) {
+            }
+        });
     }
 
     private static List<HistoryEntry> toHistoryEntries(List<BrowserHistoryStore.Entry> entries) {

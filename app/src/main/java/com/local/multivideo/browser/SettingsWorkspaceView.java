@@ -7,6 +7,8 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -16,6 +18,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.CookieManager;
+import android.webkit.WebStorage;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -47,6 +51,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Full-screen Settings workspace accessible directly from the bottom bar.
@@ -67,6 +72,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
         boolean isAlwaysShowResize();
         void onDisplaySettingChanged(boolean showBottomBar, boolean showControls,
                                      boolean showTitles, boolean snapToEdges, boolean alwaysShowResize);
+        void onClearWebViewCacheRequested();
     }
 
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -86,6 +92,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private static final int PAGE_DISCOVERY = 3;
     private static final int PAGE_ARCHIVE = 4;
     private static final int PAGE_CACHE = 5;
+    private static final long HISTORY_SEARCH_DEBOUNCE_MS = 200L;
 
     private final Context context;
     private final Callbacks callbacks;
@@ -94,6 +101,10 @@ public final class SettingsWorkspaceView extends FrameLayout {
     private final DiscoveryStore discoveryStore;
     private final CategoryArchiveStore archiveStore;
     private final VideoCacheStore cacheStore;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicInteger historyQuerySeq = new AtomicInteger(0);
+    private final AtomicInteger historyCountSeq = new AtomicInteger(0);
+    private final Runnable debouncedHistorySearch = this::refreshFilteredHistory;
 
     private int activePage = PAGE_MAIN;
     private boolean returnDirectlyToOrigin;
@@ -241,6 +252,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
     }
 
     private boolean navigateBackFromSubpage() {
+        if (activePage == PAGE_DISCOVERY && discoveryPage != null && discoveryPage.handleBackPressed()) {
+            return true;
+        }
         if (activePage == PAGE_ARCHIVE && archivePage != null && archivePage.handleBackPressed()) {
             return true;
         }
@@ -286,7 +300,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
         } else if (page == PAGE_BOOKMARKS) {
             refreshBookmarksPage();
         } else if (page == PAGE_DISCOVERY && discoveryPage != null) {
-            discoveryPage.refresh();
+            discoveryPage.resetToOverview();
         } else if (page == PAGE_ARCHIVE && archivePage != null) {
             archivePage.resetToOverview();
         } else if (page == PAGE_CACHE && cachePage != null) {
@@ -417,6 +431,14 @@ public final class SettingsWorkspaceView extends FrameLayout {
         });
         browserCard.addView(adBlockSwitch, new LinearLayout.LayoutParams(MATCH, dp(context, 48)));
 
+        browserCard.addView(buildInsetDivider(), new LinearLayout.LayoutParams(MATCH, dp(context, 1)));
+
+        TextView clearDataSummary = text(context, 12, SECONDARY);
+        clearDataSummary.setText(R.string.browser_clear_data_summary);
+        browserCard.addView(buildNavRow(context.getString(R.string.browser_clear_data_title),
+                clearDataSummary, this::showClearBrowsingDataDialog),
+                new LinearLayout.LayoutParams(MATCH, WRAP));
+
         content.addView(browserCard, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // Section 3: Player & display settings
@@ -492,8 +514,7 @@ public final class SettingsWorkspaceView extends FrameLayout {
     }
 
     private void refreshMainSummary() {
-        int historyCount = prefs.getHistoryCount();
-        historyCountText.setText(context.getString(R.string.settings_count_items, historyCount));
+        refreshHistoryCountAsync();
 
         int bookmarkCount = prefs.getBookmarks().size();
         bookmarksCountText.setText(context.getString(R.string.settings_count_bookmarks, bookmarkCount));
@@ -521,6 +542,87 @@ public final class SettingsWorkspaceView extends FrameLayout {
         bindingSwitches = false;
     }
 
+    private void refreshHistoryCountAsync() {
+        final int seq = historyCountSeq.incrementAndGet();
+        prefs.runHistoryIoAsync(() -> {
+            if (historyCountSeq.get() != seq) {
+                return;
+            }
+            final int count = prefs.getHistoryCount();
+            mainHandler.post(() -> {
+                if (historyCountSeq.get() != seq || historyCountText == null) {
+                    return;
+                }
+                historyCountText.setText(context.getString(R.string.settings_count_items, count));
+            });
+        });
+    }
+
+    private void showClearBrowsingDataDialog() {
+        final String[] items = {
+                context.getString(R.string.browser_clear_data_cookies),
+                context.getString(R.string.browser_clear_data_cache),
+                context.getString(R.string.browser_clear_data_storage),
+                context.getString(R.string.browser_clear_data_history)
+        };
+        final boolean[] checked = {false, true, false, true};
+
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.browser_clear_data_title)
+                .setMultiChoiceItems(items, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton(R.string.browser_clear_data_confirm, (dialog, which) -> {
+                    boolean clearCookies = checked[0];
+                    boolean clearCache = checked[1];
+                    boolean clearStorage = checked[2];
+                    boolean clearHistory = checked[3];
+                    if (!clearCookies && !clearCache && !clearStorage && !clearHistory) {
+                        Toast.makeText(context, R.string.browser_clear_data_none_selected, Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+
+                    List<String> clearedLabels = new ArrayList<>();
+                    if (clearCookies) {
+                        try {
+                            CookieManager cm = CookieManager.getInstance();
+                            cm.removeAllCookies(null);
+                            cm.flush();
+                        } catch (Exception ignored) {
+                        }
+                        clearedLabels.add(context.getString(R.string.browser_clear_data_item_cookies));
+                    }
+                    if (clearCache) {
+                        try {
+                            callbacks.onClearWebViewCacheRequested();
+                        } catch (Exception ignored) {
+                        }
+                        clearedLabels.add(context.getString(R.string.browser_clear_data_item_cache));
+                    }
+                    if (clearStorage) {
+                        try {
+                            WebStorage.getInstance().deleteAllData();
+                        } catch (Exception ignored) {
+                        }
+                        clearedLabels.add(context.getString(R.string.browser_clear_data_item_storage));
+                    }
+                    if (clearHistory) {
+                        clearedLabels.add(context.getString(R.string.browser_clear_data_item_history));
+                        prefs.clearHistoryAsync(() -> mainHandler.post(() -> {
+                            refreshHistoryCountAsync();
+                            if (activePage == PAGE_HISTORY) {
+                                refreshFilteredHistory();
+                            }
+                        }));
+                    }
+
+                    String summary = TextUtils.join("、", clearedLabels);
+                    Toast.makeText(context,
+                            context.getString(R.string.browser_clear_data_done, summary),
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -532,6 +634,9 @@ public final class SettingsWorkspaceView extends FrameLayout {
 
     @Override
     protected void onDetachedFromWindow() {
+        mainHandler.removeCallbacks(debouncedHistorySearch);
+        historyQuerySeq.incrementAndGet();
+        historyCountSeq.incrementAndGet();
         BackgroundDiscoveryService.removeStatusListener(discoveryStatusListener);
         cacheStore.removeListener(cacheStatusListener);
         super.onDetachedFromWindow();
@@ -619,7 +724,22 @@ public final class SettingsWorkspaceView extends FrameLayout {
     }
 
     private void buildDiscoveryPage() {
-        discoveryPage = new DiscoverySettingsView(context, this::navigateBackFromSubpage);
+        discoveryPage = new DiscoverySettingsView(context, new DiscoverySettingsView.Callbacks() {
+            @Override
+            public void onBackToSettings() {
+                navigateBackFromSubpage();
+            }
+
+            @Override
+            public void onDiscoveryVideoQueued(boolean openPlayerNow) {
+                callbacks.onArchivedVideoQueued(openPlayerNow);
+            }
+
+            @Override
+            public void onOpenUrlInBrowser(String url) {
+                callbacks.onOpenUrlInBrowser(url);
+            }
+        });
         discoveryPage.setVisibility(GONE);
         addView(discoveryPage, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
@@ -703,6 +823,15 @@ public final class SettingsWorkspaceView extends FrameLayout {
         historySearchInput.setBackground(null);
         historySearchInput.setInputType(InputType.TYPE_CLASS_TEXT);
         historySearchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        historySearchInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                mainHandler.removeCallbacks(debouncedHistorySearch);
+                refreshFilteredHistory();
+                hideKeyboard(historySearchInput);
+                return true;
+            }
+            return false;
+        });
         historySearchInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {
@@ -714,7 +843,12 @@ public final class SettingsWorkspaceView extends FrameLayout {
 
             @Override
             public void afterTextChanged(Editable s) {
-                refreshFilteredHistory();
+                if (historySearchClearBtn != null) {
+                    String q = s == null ? "" : s.toString().trim();
+                    historySearchClearBtn.setVisibility(q.isEmpty() ? GONE : VISIBLE);
+                }
+                mainHandler.removeCallbacks(debouncedHistorySearch);
+                mainHandler.postDelayed(debouncedHistorySearch, HISTORY_SEARCH_DEBOUNCE_MS);
             }
         });
         historySearchBar.addView(historySearchInput, new LinearLayout.LayoutParams(0, dp(context, 42), 1f));
@@ -823,9 +957,10 @@ public final class SettingsWorkspaceView extends FrameLayout {
                     callbacks.onOpenUrlInBrowser(entry.url);
                 });
                 holder.removeBtn.setOnClickListener(v -> {
-                    prefs.removeHistory(entry.url);
-                    refreshFilteredHistory();
-                    refreshMainSummary();
+                    prefs.removeHistoryAsync(entry.url, () -> mainHandler.post(() -> {
+                        refreshFilteredHistory();
+                        refreshHistoryCountAsync();
+                    }));
                 });
                 return convertView;
             }
@@ -838,29 +973,44 @@ public final class SettingsWorkspaceView extends FrameLayout {
     }
 
     private void refreshFilteredHistory() {
-        String query = historySearchInput != null ? historySearchInput.getText().toString().trim() : "";
+        mainHandler.removeCallbacks(debouncedHistorySearch);
+        final String query = historySearchInput != null ? historySearchInput.getText().toString().trim() : "";
         historySearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
-        int totalCount = prefs.getHistoryCount();
-        List<BrowserPrefsStore.HistoryEntry> matched = prefs.searchHistory(query);
+        final int seq = historyQuerySeq.incrementAndGet();
 
-        visibleHistory.clear();
-        visibleHistory.addAll(matched);
-        historyAdapter.notifyDataSetChanged();
+        prefs.runHistoryIoAsync(() -> {
+            if (historyQuerySeq.get() != seq) {
+                return;
+            }
+            final int totalCount = prefs.getHistoryCount();
+            final List<BrowserPrefsStore.HistoryEntry> matched = prefs.searchHistory(query);
+            if (historyQuerySeq.get() != seq) {
+                return;
+            }
+            mainHandler.post(() -> {
+                if (historyQuerySeq.get() != seq) {
+                    return;
+                }
+                visibleHistory.clear();
+                visibleHistory.addAll(matched);
+                historyAdapter.notifyDataSetChanged();
 
-        historyHeaderTitle.setText(query.isEmpty()
-                ? context.getString(R.string.browser_history_count, totalCount)
-                : context.getString(R.string.browser_history) + " (" + matched.size() + "/" + totalCount + ")");
-        historyClearBtn.setVisibility(totalCount > 0 ? VISIBLE : GONE);
-        historySearchBar.setVisibility(totalCount > 0 ? VISIBLE : GONE);
+                historyHeaderTitle.setText(query.isEmpty()
+                        ? context.getString(R.string.browser_history_count, totalCount)
+                        : context.getString(R.string.browser_history) + " (" + matched.size() + "/" + totalCount + ")");
+                historyClearBtn.setVisibility(totalCount > 0 ? VISIBLE : GONE);
+                historySearchBar.setVisibility(totalCount > 0 ? VISIBLE : GONE);
 
-        if (matched.isEmpty()) {
-            historyListView.setVisibility(GONE);
-            historyEmptyView.setVisibility(VISIBLE);
-            historyEmptyView.setText(totalCount == 0 ? R.string.browser_history_empty : R.string.browser_history_no_match);
-        } else {
-            historyListView.setVisibility(VISIBLE);
-            historyEmptyView.setVisibility(GONE);
-        }
+                if (matched.isEmpty()) {
+                    historyListView.setVisibility(GONE);
+                    historyEmptyView.setVisibility(VISIBLE);
+                    historyEmptyView.setText(totalCount == 0 ? R.string.browser_history_empty : R.string.browser_history_no_match);
+                } else {
+                    historyListView.setVisibility(VISIBLE);
+                    historyEmptyView.setVisibility(GONE);
+                }
+            });
+        });
     }
 
     private void confirmClearHistory() {
@@ -868,10 +1018,11 @@ public final class SettingsWorkspaceView extends FrameLayout {
                 .setTitle(R.string.browser_history)
                 .setMessage(R.string.browser_history_clear_confirm)
                 .setPositiveButton(R.string.confirm, (d, w) -> {
-                    prefs.clearHistory();
-                    refreshMainSummary();
-                    refreshFilteredHistory();
-                    Toast.makeText(context, R.string.browser_history_cleared, Toast.LENGTH_SHORT).show();
+                    prefs.clearHistoryAsync(() -> mainHandler.post(() -> {
+                        refreshHistoryCountAsync();
+                        refreshFilteredHistory();
+                        Toast.makeText(context, R.string.browser_history_cleared, Toast.LENGTH_SHORT).show();
+                    }));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();

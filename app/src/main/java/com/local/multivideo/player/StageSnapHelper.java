@@ -170,7 +170,7 @@ final class StageSnapHelper {
     static CornerSnapResult snapCornerResizeWidth(List<VideoPane> panes, VideoPane active,
                                                   float candidateW, float minW, float maxW,
                                                   int stageWidth, int stageHeight, float threshold) {
-        float ar = active.aspectRatio;
+        float ar = active.effectiveBoxAspect();
         float bestW = candidateW;
         float bestGuideX = Float.NaN;
         float bestGuideY = Float.NaN;

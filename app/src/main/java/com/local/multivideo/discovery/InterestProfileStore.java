@@ -46,7 +46,7 @@ public final class InterestProfileStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "discovery_interest.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE = "term_weights";
     private static final String GLOBAL_SCOPE = "*";
 
@@ -73,6 +73,12 @@ public final class InterestProfileStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE + " ("
                 + "scope TEXT NOT NULL, "
@@ -83,6 +89,8 @@ public final class InterestProfileStore extends SQLiteOpenHelper {
                 + "PRIMARY KEY (scope, term))");
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_interest_scope_weight ON " + TABLE
                 + " (scope, weight DESC, updated_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_interest_scope_updated ON " + TABLE
+                + " (scope, updated_at DESC)");
     }
 
     @Override

@@ -2,6 +2,8 @@ package com.local.multivideo.discovery;
 
 import android.net.Uri;
 
+import com.local.multivideo.archive.RuleMatcher;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -82,23 +84,7 @@ public final class DiscoverySeed {
     }
 
     public static List<String> parseKeywords(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return Collections.emptyList();
-        }
-        String[] parts = raw.split("[,，;；、\\r\\n\\t]+|\\s+");
-        List<String> result = new ArrayList<>();
-        Set<String> seenLower = new LinkedHashSet<>();
-        for (String part : parts) {
-            String clean = part.trim();
-            if (clean.isEmpty()) {
-                continue;
-            }
-            String lower = clean.toLowerCase(Locale.ROOT);
-            if (seenLower.add(lower)) {
-                result.add(clean);
-            }
-        }
-        return Collections.unmodifiableList(result);
+        return RuleMatcher.parseRules(raw);
     }
 
     public static String formatKeywords(List<String> keywords) {

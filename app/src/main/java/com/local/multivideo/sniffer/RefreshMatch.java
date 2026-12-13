@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
  * reliably in the background while still protecting multi-video pages from substituting
  * an unrelated clip.</p>
  */
-final class RefreshMatch {
+public final class RefreshMatch {
     static final class Candidate {
         final String url;
         final String fingerprint;
@@ -72,6 +72,134 @@ final class RefreshMatch {
             }
         }
         return match;
+    }
+
+    /**
+     * Extracts a compact, non-ephemeral match hint from a stream URL so a page-only lite seed
+     * can still disambiguate multi-video pages without storing the full signed URL.
+     */
+    public static String extractMatchHint(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return null;
+        }
+        String file = meaningfulFilename(rawUrl);
+        if (!file.isEmpty()) {
+            return file.length() <= 48 ? file : file.substring(file.length() - 48);
+        }
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String path = uri.getPath();
+            if (path == null || path.isBlank()) {
+                return null;
+            }
+            String[] segments = path.split("/");
+            for (int i = segments.length - 1; i >= 0; i--) {
+                String seg = segments[i].trim().toLowerCase(Locale.ROOT);
+                if (seg.isEmpty() || GENERIC_FILENAMES.contains(seg)) {
+                    continue;
+                }
+                if (seg.length() >= 3 && seg.length() <= 48 && !isEphemeralPathSegment(seg)
+                        && !isGenericDir(seg)) {
+                    return seg;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isGenericDir(String seg) {
+        return switch (seg) {
+            case "hls", "dash", "vod", "live", "video", "videos", "stream", "media", "play",
+                 "cdn", "static", "files", "uploads", "content", "v1", "v2", "api", "mp4", "m3u8" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Selects the best candidate when resolving a page-only lite seed for the first time.
+     * Unlike strict refresh matching, falls back to the primary playable stream when no hint matches.
+     */
+    static int selectForSeedResolve(
+            String matchHint,
+            String formatFamily,
+            List<Candidate> hits,
+            Set<String> excludedUrls) {
+        if (hits == null || hits.isEmpty()) {
+            return -1;
+        }
+        Set<String> excluded = excludedUrls == null ? Set.of() : excludedUrls;
+        List<Integer> usable = new ArrayList<>();
+        for (int i = 0; i < hits.size(); i++) {
+            Candidate c = hits.get(i);
+            if (c == null || c.url.isEmpty() || isLikelyAdUrl(c.url) || excluded.contains(c.url)) {
+                continue;
+            }
+            usable.add(i);
+        }
+        if (usable.isEmpty()) {
+            return -1;
+        }
+
+        Map<String, Integer> bestIndexByFp = new LinkedHashMap<>();
+        for (int idx : usable) {
+            Candidate c = hits.get(idx);
+            String fpKey = c.fingerprint.isEmpty() ? c.url.toLowerCase(Locale.ROOT) : c.fingerprint;
+            Integer prev = bestIndexByFp.get(fpKey);
+            if (prev == null || (!hits.get(prev).fromWebView && c.fromWebView)) {
+                bestIndexByFp.put(fpKey, idx);
+            }
+        }
+        List<Integer> deduped = new ArrayList<>(bestIndexByFp.values());
+
+        String normalizedHint = matchHint == null ? "" : matchHint.trim().toLowerCase(Locale.ROOT);
+        if (!normalizedHint.isEmpty()) {
+            int hintBest = -1;
+            int hintScore = -1;
+            for (int idx : deduped) {
+                Candidate c = hits.get(idx);
+                String lowerUrl = c.url.toLowerCase(Locale.ROOT);
+                boolean exactFile = normalizedHint.equals(meaningfulFilename(c.url));
+                boolean pathContains = lowerUrl.contains(normalizedHint);
+                if (!exactFile && !pathContains) {
+                    continue;
+                }
+                int score = (exactFile ? 100 : 50)
+                        + (formatsCompatible(formatFamily, c.formatFamily) ? 20 : 0)
+                        + (c.fromWebView ? 10 : 0);
+                if (score > hintScore) {
+                    hintScore = score;
+                    hintBest = idx;
+                }
+            }
+            if (hintBest >= 0) {
+                return hintBest;
+            }
+        }
+
+        if (deduped.size() == 1) {
+            return deduped.get(0);
+        }
+
+        String wantedFormat = formatFamily == null ? "" : formatFamily.trim().toUpperCase(Locale.ROOT);
+        int bestIdx = deduped.get(0);
+        int bestScore = Integer.MIN_VALUE;
+        for (int idx : deduped) {
+            Candidate c = hits.get(idx);
+            int score = 0;
+            if (c.fromWebView) score += 40;
+            if (!wantedFormat.isEmpty() && !"OTHER".equals(wantedFormat) && wantedFormat.equals(c.formatFamily)) {
+                score += 30;
+            }
+            if ("HLS".equals(c.formatFamily) || "DASH".equals(c.formatFamily)) {
+                score += 10;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = idx;
+            }
+        }
+        return bestIdx;
     }
 
     /**

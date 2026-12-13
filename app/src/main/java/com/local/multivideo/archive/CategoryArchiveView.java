@@ -18,6 +18,7 @@ import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -28,6 +29,7 @@ import android.widget.Toast;
 
 import com.local.multivideo.R;
 import com.local.multivideo.cache.VideoCacheEntry;
+import com.local.multivideo.cache.VideoCacheKey;
 import com.local.multivideo.cache.VideoCacheStore;
 import com.local.multivideo.core.VideoSource;
 import com.local.multivideo.core.MediaPreview;
@@ -37,6 +39,7 @@ import com.local.multivideo.player.PlaylistStore;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -44,6 +47,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Full-screen Category Archive workspace embedded inside Settings:
@@ -83,6 +90,13 @@ public final class CategoryArchiveView extends FrameLayout {
     private final PlaylistStore.Listener playlistListener = () -> post(this::refreshDetailIfVisible);
     private final VideoCacheStore.Listener cacheListener = () -> post(this::refreshDetailIfVisible);
 
+    private static final long SEARCH_DEBOUNCE_MS = 200L;
+    private static final ExecutorService ARCHIVE_WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "archive-view-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
     private int safeLeft;
     private int safeTop;
     private int safeRight;
@@ -91,6 +105,16 @@ public final class CategoryArchiveView extends FrameLayout {
     private static final String ALL_CATEGORIES = "";
     private final Map<String, String> categoryNames = new LinkedHashMap<>();
     private List<ArchivedVideo> detailVideos = List.of();
+    private Map<String, VideoCacheEntry> cachedEntriesByKey = Collections.emptyMap();
+    private List<LibraryFilterSort.DomainCount> detailTopDomains = Collections.emptyList();
+    private LibraryFilterSort.FilterState filterState = LibraryFilterSort.FilterState.defaults();
+    private final ConcurrentHashMap<String, String> urlKeyCache = new ConcurrentHashMap<>();
+    private final AtomicInteger detailLoadGen = new AtomicInteger(0);
+    private final Runnable debouncedFilterRunnable = () -> {
+        if (openCategoryId != null) {
+            applyDetailFilterAsync();
+        }
+    };
 
     // Overview page
     private LinearLayout overviewPage;
@@ -109,6 +133,14 @@ public final class CategoryArchiveView extends FrameLayout {
     private LinearLayout detailSearchWrap;
     private EditText detailSearchInput;
     private ImageButton detailSearchClearBtn;
+    private HorizontalScrollView detailFilterBar;
+    private Button sortChipBtn;
+    private Button cachedChipBtn;
+    private Button unwatchedChipBtn;
+    private Button durationChipBtn;
+    private Button formatChipBtn;
+    private Button domainChipBtn;
+    private Button resetFilterBtn;
     private TextView detailEmptyView;
     private ListView detailListView;
     private final List<ArchivedVideo> visibleVideos = new ArrayList<>();
@@ -139,6 +171,8 @@ public final class CategoryArchiveView extends FrameLayout {
 
     @Override
     protected void onDetachedFromWindow() {
+        removeCallbacks(debouncedFilterRunnable);
+        detailLoadGen.incrementAndGet();
         archiveStore.removeListener(archiveListener);
         playlistStore.removeListener(playlistListener);
         VideoCacheStore.get(context).removeListener(cacheListener);
@@ -196,8 +230,12 @@ public final class CategoryArchiveView extends FrameLayout {
 
     private void showOverview() {
         hideKeyboard(detailSearchInput);
+        removeCallbacks(debouncedFilterRunnable);
+        detailLoadGen.incrementAndGet();
         openCategoryId = null;
         detailVideos = List.of();
+        detailTopDomains = Collections.emptyList();
+        filterState = LibraryFilterSort.FilterState.defaults();
         visibleVideos.clear();
         detailAdapter.notifyDataSetChanged();
         overviewPage.setVisibility(VISIBLE);
@@ -212,6 +250,7 @@ public final class CategoryArchiveView extends FrameLayout {
             return;
         }
         openCategoryId = categoryId;
+        filterState = LibraryFilterSort.FilterState.defaults();
         overviewPage.setVisibility(GONE);
         detailPage.setVisibility(VISIBLE);
         if (detailSearchInput != null) {
@@ -500,7 +539,12 @@ public final class CategoryArchiveView extends FrameLayout {
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override
             public void afterTextChanged(Editable s) {
-                if (openCategoryId != null) applyDetailFilter();
+                if (openCategoryId != null) {
+                    String q = s == null ? "" : s.toString().trim();
+                    detailSearchClearBtn.setVisibility(q.isEmpty() ? GONE : VISIBLE);
+                    removeCallbacks(debouncedFilterRunnable);
+                    postDelayed(debouncedFilterRunnable, SEARCH_DEBOUNCE_MS);
+                }
             }
         });
         searchBar.addView(detailSearchInput, new LinearLayout.LayoutParams(0, dp(context, 40), 1f));
@@ -511,6 +555,61 @@ public final class CategoryArchiveView extends FrameLayout {
         searchBar.addView(detailSearchClearBtn, new LinearLayout.LayoutParams(dp(context, 30), dp(context, 30)));
 
         detailSearchWrap.addView(searchBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Compact horizontal multi-dimensional filter & sort chip bar
+        detailFilterBar = new HorizontalScrollView(context);
+        detailFilterBar.setHorizontalScrollBarEnabled(false);
+        LinearLayout chipRow = row(context);
+        chipRow.setPadding(0, dp(context, 8), 0, dp(context, 2));
+
+        sortChipBtn = compactChipButton();
+        sortChipBtn.setOnClickListener(v -> showSortPickerDialog());
+        chipRow.addView(sortChipBtn, chipLayoutParams());
+
+        cachedChipBtn = compactChipButton();
+        cachedChipBtn.setOnClickListener(v -> {
+            filterState = filterState.withCachedOnly(!filterState.cachedOnly);
+            updateFilterChipsUi();
+            applyDetailFilterAsync();
+        });
+        chipRow.addView(cachedChipBtn, chipLayoutParams());
+
+        unwatchedChipBtn = compactChipButton();
+        unwatchedChipBtn.setOnClickListener(v -> {
+            filterState = filterState.withUnwatchedOnly(!filterState.unwatchedOnly);
+            updateFilterChipsUi();
+            applyDetailFilterAsync();
+        });
+        chipRow.addView(unwatchedChipBtn, chipLayoutParams());
+
+        durationChipBtn = compactChipButton();
+        durationChipBtn.setOnClickListener(v -> showDurationPickerDialog());
+        chipRow.addView(durationChipBtn, chipLayoutParams());
+
+        formatChipBtn = compactChipButton();
+        formatChipBtn.setOnClickListener(v -> showFormatPickerDialog());
+        chipRow.addView(formatChipBtn, chipLayoutParams());
+
+        domainChipBtn = compactChipButton();
+        domainChipBtn.setOnClickListener(v -> showDomainPickerDialog());
+        chipRow.addView(domainChipBtn, chipLayoutParams());
+
+        resetFilterBtn = compactChipButton();
+        resetFilterBtn.setText(R.string.lib_filter_reset);
+        resetFilterBtn.setTextColor(DELETE_TEXT);
+        resetFilterBtn.setBackground(shape(context, DELETE_BG, 99, 0));
+        resetFilterBtn.setVisibility(GONE);
+        resetFilterBtn.setOnClickListener(v -> {
+            filterState = LibraryFilterSort.FilterState.defaults();
+            updateFilterChipsUi();
+            applyDetailFilterAsync();
+        });
+        chipRow.addView(resetFilterBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 28)));
+
+        detailFilterBar.addView(chipRow, new FrameLayout.LayoutParams(WRAP, WRAP));
+        detailSearchWrap.addView(detailFilterBar, new LinearLayout.LayoutParams(MATCH, WRAP));
+        updateFilterChipsUi();
+
         detailPage.addView(detailSearchWrap, new LinearLayout.LayoutParams(MATCH, WRAP));
 
         // Body host: empty state or virtualized ListView
@@ -652,7 +751,7 @@ public final class CategoryArchiveView extends FrameLayout {
                 holder.formatPill.setText(source.formatBadge());
 
                 VideoCacheEntry cacheEntry = source.isNetwork()
-                        ? VideoCacheStore.get(context).findBySource(source) : null;
+                        ? cachedEntriesByKey.get(cachedKeyFor(source)) : null;
                 if (cacheEntry != null && cacheEntry.isReadyOnDisk()) {
                     holder.cachePill.setText(R.string.cache_badge_ready);
                     holder.cachePill.setTextColor(SAVED_TEXT);
@@ -709,30 +808,124 @@ public final class CategoryArchiveView extends FrameLayout {
     }
 
     private void refreshDetailPage(VideoCategory category) {
-        boolean all = ALL_CATEGORIES.equals(openCategoryId);
+        String targetCatId = openCategoryId;
+        if (targetCatId == null) {
+            return;
+        }
+        boolean all = ALL_CATEGORIES.equals(targetCatId);
         editRuleBtn.setVisibility(all ? GONE : VISIBLE);
         detailRuleStrip.setVisibility(all ? GONE : VISIBLE);
-        if (!all) detailRuleText.setText(formatCategoryRuleSummary(category));
+        if (!all && category != null) detailRuleText.setText(formatCategoryRuleSummary(category));
         detailSearchInput.setHint(all ? R.string.archive_search_all_hint : R.string.archive_search_hint);
-        categoryNames.clear();
-        for (VideoCategory c : archiveStore.getCategories()) categoryNames.put(c.id, c.name);
-        detailVideos = all ? archiveStore.getAllVideos() : archiveStore.getVideosInCategory(category.id, "");
-        applyDetailFilter();
+        updateFilterChipsUi();
+
+        int gen = detailLoadGen.incrementAndGet();
+        String query = detailSearchInput.getText() == null ? "" : detailSearchInput.getText().toString().trim();
+        LibraryFilterSort.FilterState stateSnapshot = filterState;
+
+        ARCHIVE_WORKER.execute(() -> {
+            Map<String, String> names = new LinkedHashMap<>();
+            for (VideoCategory c : archiveStore.getCategories()) {
+                names.put(c.id, c.name);
+            }
+            List<ArchivedVideo> loaded = all
+                    ? archiveStore.getAllVideos()
+                    : archiveStore.getVideosInCategory(targetCatId, "");
+            LibraryMetadataHelper.Snapshot metaSnap = LibraryMetadataHelper.loadSnapshot(context, true);
+            List<LibraryFilterSort.ItemMeta<ArchivedVideo>> items = buildArchiveItemMetas(loaded, names, all, metaSnap);
+            List<LibraryFilterSort.DomainCount> domains = LibraryFilterSort.extractTopDomains(items, 12);
+            List<ArchivedVideo> filtered = LibraryFilterSort.apply(items, stateSnapshot, query);
+
+            post(() -> {
+                if (gen != detailLoadGen.get() || !targetCatId.equals(openCategoryId)) {
+                    return;
+                }
+                categoryNames.clear();
+                categoryNames.putAll(names);
+                detailVideos = loaded;
+                cachedEntriesByKey = metaSnap.cacheEntriesByKey;
+                detailTopDomains = domains;
+                bindFilteredDetailResult(filtered, query, all);
+            });
+        });
     }
 
-    private void applyDetailFilter() {
-        String query = detailSearchInput.getText().toString().trim();
-        detailSearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
-        boolean all = ALL_CATEGORIES.equals(openCategoryId);
-        visibleVideos.clear();
-        for (ArchivedVideo video : detailVideos) {
-            String categoryName = all ? categoryNames.getOrDefault(video.categoryId, "") : "";
-            if (video.matches(query, categoryName)) visibleVideos.add(video);
+    private void applyDetailFilterAsync() {
+        String targetCatId = openCategoryId;
+        if (targetCatId == null) {
+            return;
         }
+        boolean all = ALL_CATEGORIES.equals(targetCatId);
+        String query = detailSearchInput.getText() == null ? "" : detailSearchInput.getText().toString().trim();
+        detailSearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
+        List<ArchivedVideo> videosSnapshot = detailVideos;
+        Map<String, String> namesSnapshot = new LinkedHashMap<>(categoryNames);
+        LibraryFilterSort.FilterState stateSnapshot = filterState;
+        int gen = detailLoadGen.incrementAndGet();
+
+        ARCHIVE_WORKER.execute(() -> {
+            LibraryMetadataHelper.Snapshot metaSnap = LibraryMetadataHelper.loadSnapshot(context, true);
+            List<LibraryFilterSort.ItemMeta<ArchivedVideo>> items =
+                    buildArchiveItemMetas(videosSnapshot, namesSnapshot, all, metaSnap);
+            List<LibraryFilterSort.DomainCount> domains = LibraryFilterSort.extractTopDomains(items, 12);
+            List<ArchivedVideo> filtered = LibraryFilterSort.apply(items, stateSnapshot, query);
+
+            post(() -> {
+                if (gen != detailLoadGen.get() || !targetCatId.equals(openCategoryId)) {
+                    return;
+                }
+                cachedEntriesByKey = metaSnap.cacheEntriesByKey;
+                detailTopDomains = domains;
+                bindFilteredDetailResult(filtered, query, all);
+            });
+        });
+    }
+
+    private List<LibraryFilterSort.ItemMeta<ArchivedVideo>> buildArchiveItemMetas(
+            List<ArchivedVideo> videos, Map<String, String> names, boolean allCategories,
+            LibraryMetadataHelper.Snapshot metaSnap) {
+        List<LibraryFilterSort.ItemMeta<ArchivedVideo>> result = new ArrayList<>(videos.size());
+        for (ArchivedVideo video : videos) {
+            if (video == null || video.source == null) {
+                continue;
+            }
+            VideoSource source = video.source;
+            String catName = allCategories ? names.getOrDefault(video.categoryId, "") : "";
+            String file = source.uri == null ? null : source.uri.getLastPathSegment();
+            String extra = video.matchedKeyword + " " + catName + " " + (file == null ? "" : file)
+                    + " " + source.hostSummary();
+            LibraryMetadataHelper.WatchProgress wp = metaSnap.watchProgressFor(source);
+            boolean watchFinished = wp != null && wp.isFinished();
+            double progressRatio = wp == null ? 0.0 : wp.progressRatio();
+            long durationMs = metaSnap.knownDurationMs(source);
+            boolean cachedReady = source.isNetwork() && metaSnap.readyCacheKeys.contains(cachedKeyFor(source));
+            String host = LibraryMetadataHelper.effectiveHost(source);
+            result.add(new LibraryFilterSort.ItemMeta<>(
+                    video,
+                    source.title,
+                    extra,
+                    source.formatBadge(),
+                    host,
+                    !source.isNetwork(),
+                    cachedReady,
+                    watchFinished,
+                    progressRatio,
+                    durationMs,
+                    video.archivedAt,
+                    0.0));
+        }
+        return result;
+    }
+
+    private void bindFilteredDetailResult(List<ArchivedVideo> filtered, String query, boolean all) {
+        detailSearchClearBtn.setVisibility(query.isEmpty() ? GONE : VISIBLE);
+        visibleVideos.clear();
+        visibleVideos.addAll(filtered);
         detailAdapter.notifyDataSetChanged();
         String title = all ? context.getString(R.string.archive_all)
                 : categoryNames.getOrDefault(openCategoryId, "");
-        detailHeaderTitle.setText(query.isEmpty()
+        boolean hasFilter = !query.isEmpty() || filterState.hasActiveFilters();
+        detailHeaderTitle.setText(!hasFilter
                 ? context.getString(R.string.archive_count_title, title, detailVideos.size())
                 : context.getString(R.string.archive_filter_title, title, visibleVideos.size(), detailVideos.size()));
         detailAddAllBtn.setVisibility(visibleVideos.isEmpty() ? GONE : VISIBLE);
@@ -745,6 +938,211 @@ public final class CategoryArchiveView extends FrameLayout {
             detailListView.setVisibility(VISIBLE);
             detailEmptyView.setVisibility(GONE);
         }
+        updateFilterChipsUi();
+    }
+
+    private Button compactChipButton() {
+        Button btn = new Button(context);
+        btn.setTextSize(11);
+        btn.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setMinHeight(0);
+        btn.setMinWidth(0);
+        btn.setMinimumHeight(0);
+        btn.setMinimumWidth(0);
+        btn.setPadding(dp(context, 10), 0, dp(context, 10), 0);
+        btn.setStateListAnimator(null);
+        return btn;
+    }
+
+    private LinearLayout.LayoutParams chipLayoutParams() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WRAP, dp(context, 28));
+        lp.setMarginEnd(dp(context, 6));
+        return lp;
+    }
+
+    private void styleChip(Button btn, boolean active, String label) {
+        btn.setText(label);
+        btn.setTextColor(active ? ON_ACCENT : SECONDARY);
+        btn.setBackground(shape(context, active ? ACCENT : PANEL, 99, active ? 0 : BORDER));
+    }
+
+    private void updateFilterChipsUi() {
+        if (sortChipBtn == null) {
+            return;
+        }
+        String sortLabel = switch (filterState.sortOrder) {
+            case DURATION_DESC -> context.getString(R.string.lib_sort_duration);
+            case TITLE_ASC -> context.getString(R.string.lib_sort_az);
+            case WATCH_PROGRESS -> context.getString(R.string.lib_sort_progress);
+            default -> context.getString(R.string.lib_sort_newest);
+        };
+        boolean customSort = filterState.sortOrder != LibraryFilterSort.SortOrder.NEWEST;
+        sortChipBtn.setText(context.getString(R.string.lib_sort_prefix, sortLabel) + " ▾");
+        sortChipBtn.setTextColor(customSort ? ON_ACCENT : ACCENT);
+        sortChipBtn.setBackground(shape(context, customSort ? ACCENT : ACCENT_SOFT, 99, 0));
+
+        styleChip(cachedChipBtn, filterState.cachedOnly, context.getString(R.string.lib_filter_cached));
+        styleChip(unwatchedChipBtn, filterState.unwatchedOnly, context.getString(R.string.lib_filter_unwatched));
+
+        String durLabel = switch (filterState.durationBucket) {
+            case SHORT -> context.getString(R.string.lib_filter_dur_short);
+            case MEDIUM -> context.getString(R.string.lib_filter_dur_medium);
+            case LONG -> context.getString(R.string.lib_filter_dur_long);
+            case ALL -> context.getString(R.string.lib_filter_duration) + " ▾";
+        };
+        styleChip(durationChipBtn, filterState.durationBucket != LibraryFilterSort.DurationBucket.ALL, durLabel);
+
+        String fmtLabel = switch (filterState.formatFilter) {
+            case HLS -> context.getString(R.string.lib_filter_fmt_hls);
+            case MP4 -> context.getString(R.string.lib_filter_fmt_mp4);
+            case LOCAL -> context.getString(R.string.lib_filter_fmt_local);
+            case ALL -> context.getString(R.string.lib_filter_format) + " ▾";
+        };
+        styleChip(formatChipBtn, filterState.formatFilter != LibraryFilterSort.FormatFilter.ALL, fmtLabel);
+
+        String domLabel = filterState.domainFilter.isEmpty()
+                ? context.getString(R.string.lib_filter_domain) + " ▾"
+                : filterState.domainFilter;
+        styleChip(domainChipBtn, !filterState.domainFilter.isEmpty(), domLabel);
+
+        resetFilterBtn.setVisibility(filterState.isDefault() ? GONE : VISIBLE);
+    }
+
+    private void showSortPickerDialog() {
+        LibraryFilterSort.SortOrder[] options = {
+                LibraryFilterSort.SortOrder.NEWEST,
+                LibraryFilterSort.SortOrder.DURATION_DESC,
+                LibraryFilterSort.SortOrder.TITLE_ASC,
+                LibraryFilterSort.SortOrder.WATCH_PROGRESS
+        };
+        String[] labels = {
+                context.getString(R.string.lib_sort_newest),
+                context.getString(R.string.lib_sort_duration),
+                context.getString(R.string.lib_sort_az),
+                context.getString(R.string.lib_sort_progress)
+        };
+        int checked = 0;
+        for (int i = 0; i < options.length; i++) {
+            if (options[i] == filterState.sortOrder) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.lib_sort_title)
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    filterState = filterState.withSortOrder(options[which]);
+                    updateFilterChipsUi();
+                    applyDetailFilterAsync();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showDurationPickerDialog() {
+        LibraryFilterSort.DurationBucket[] options = {
+                LibraryFilterSort.DurationBucket.ALL,
+                LibraryFilterSort.DurationBucket.SHORT,
+                LibraryFilterSort.DurationBucket.MEDIUM,
+                LibraryFilterSort.DurationBucket.LONG
+        };
+        String[] labels = {
+                context.getString(R.string.lib_filter_dur_all),
+                context.getString(R.string.lib_filter_dur_short),
+                context.getString(R.string.lib_filter_dur_medium),
+                context.getString(R.string.lib_filter_dur_long)
+        };
+        int checked = 0;
+        for (int i = 0; i < options.length; i++) {
+            if (options[i] == filterState.durationBucket) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.lib_filter_duration)
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    filterState = filterState.withDurationBucket(options[which]);
+                    updateFilterChipsUi();
+                    applyDetailFilterAsync();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showFormatPickerDialog() {
+        LibraryFilterSort.FormatFilter[] options = {
+                LibraryFilterSort.FormatFilter.ALL,
+                LibraryFilterSort.FormatFilter.HLS,
+                LibraryFilterSort.FormatFilter.MP4,
+                LibraryFilterSort.FormatFilter.LOCAL
+        };
+        String[] labels = {
+                context.getString(R.string.lib_filter_fmt_all),
+                context.getString(R.string.lib_filter_fmt_hls),
+                context.getString(R.string.lib_filter_fmt_mp4),
+                context.getString(R.string.lib_filter_fmt_local)
+        };
+        int checked = 0;
+        for (int i = 0; i < options.length; i++) {
+            if (options[i] == filterState.formatFilter) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.lib_filter_format)
+                .setSingleChoiceItems(labels, checked, (d, which) -> {
+                    filterState = filterState.withFormatFilter(options[which]);
+                    updateFilterChipsUi();
+                    applyDetailFilterAsync();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showDomainPickerDialog() {
+        List<String> domainValues = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        domainValues.add("");
+        labels.add(context.getString(R.string.lib_filter_domain_all));
+        for (LibraryFilterSort.DomainCount dc : detailTopDomains) {
+            domainValues.add(dc.domain);
+            labels.add(context.getString(R.string.lib_filter_domain_item, dc.domain, dc.count));
+        }
+        int checked = Math.max(0, domainValues.indexOf(filterState.domainFilter));
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.lib_filter_domain)
+                .setSingleChoiceItems(labels.toArray(new String[0]), checked, (d, which) -> {
+                    filterState = filterState.withDomainFilter(domainValues.get(which));
+                    updateFilterChipsUi();
+                    applyDetailFilterAsync();
+                    d.dismiss();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private String cachedKeyFor(VideoSource source) {
+        if (source == null || source.uri == null) {
+            return "";
+        }
+        String raw = source.uri.toString();
+        String cached = urlKeyCache.get(raw);
+        if (cached != null) {
+            return cached;
+        }
+        String computed = VideoCacheKey.keyFor(source);
+        if (urlKeyCache.size() >= 2048) {
+            urlKeyCache.clear();
+        }
+        urlKeyCache.put(raw, computed);
+        return computed;
     }
 
     private void addSingleToPlaylist(VideoSource source, boolean openPlayerNow) {
@@ -797,11 +1195,15 @@ public final class CategoryArchiveView extends FrameLayout {
         for (DiscoveredVideo item : discoveryStore.getActiveItems()) {
             if (item != null && item.source != null) candidates.add(item.source);
         }
+        LibraryMetadataHelper.Snapshot metaSnap = LibraryMetadataHelper.loadSnapshot(context, false);
         List<VideoSource> matches = new ArrayList<>();
+        List<String> matchedRules = new ArrayList<>();
         for (VideoSource source : candidates) {
-            if (category.matchTitle(source.title) != null
-                    && alreadySaved.add(CategoryArchiveStore.dedupeKeyOf(source))) {
+            long dur = metaSnap.knownDurationMs(source);
+            String matched = category.matchSource(source, dur);
+            if (matched != null && alreadySaved.add(CategoryArchiveStore.dedupeKeyOf(source))) {
                 matches.add(source);
+                matchedRules.add(matched);
             }
         }
         if (matches.isEmpty()) {
@@ -814,7 +1216,7 @@ public final class CategoryArchiveView extends FrameLayout {
             VideoSource source = matches.get(i);
             String file = source.uri.getLastPathSegment();
             labels[i] = source.title + "\n" + context.getString(R.string.archive_matched_badge,
-                    category.matchTitle(source.title)) + (file == null ? "" : " · " + file);
+                    matchedRules.get(i)) + (file == null ? "" : " · " + file);
             selected[i] = true;
         }
         new AlertDialog.Builder(context)
@@ -837,9 +1239,10 @@ public final class CategoryArchiveView extends FrameLayout {
     // ---- Dialogs ----
 
     private void showCategoryEditorDialog(VideoCategory existing) {
+        ScrollView scroll = new ScrollView(context);
         LinearLayout form = column(context);
         int pad = dp(context, 18);
-        form.setPadding(pad, dp(context, 12), pad, dp(context, 4));
+        form.setPadding(pad, dp(context, 12), pad, dp(context, 8));
 
         EditText nameInput = new EditText(context);
         nameInput.setHint(R.string.archive_category_name_hint);
@@ -852,13 +1255,103 @@ public final class CategoryArchiveView extends FrameLayout {
         EditText keywordsInput = new EditText(context);
         keywordsInput.setHint(R.string.archive_category_keywords_hint);
         keywordsInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-        keywordsInput.setMaxLines(3);
+        keywordsInput.setMaxLines(4);
         if (existing != null) {
             keywordsInput.setText(VideoCategory.formatKeywords(existing.keywords));
         }
         LinearLayout.LayoutParams kwLp = new LinearLayout.LayoutParams(MATCH, WRAP);
         kwLp.topMargin = dp(context, 10);
         form.addView(keywordsInput, kwLp);
+
+        TextView syntaxHint = text(context, 11, SECONDARY);
+        syntaxHint.setText(R.string.rule_syntax_hint);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        hintLp.topMargin = dp(context, 4);
+        form.addView(syntaxHint, hintLp);
+
+        LinearLayout previewActionRow = row(context);
+        previewActionRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams paLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        paLp.topMargin = dp(context, 8);
+
+        Button previewBtn = button(context, R.string.rule_preview_btn, false);
+        previewBtn.setTextSize(12);
+        previewBtn.setTextColor(ACCENT);
+        previewBtn.setBackground(shape(context, ACCENT_SOFT, 14, 0));
+        previewBtn.setPadding(dp(context, 12), 0, dp(context, 12), 0);
+        previewActionRow.addView(previewBtn, new LinearLayout.LayoutParams(WRAP, dp(context, 30)));
+        form.addView(previewActionRow, paLp);
+
+        TextView previewResultText = text(context, 11, FOREGROUND);
+        previewResultText.setBackground(shape(context, SURFACE_SUBTLE, 10, BORDER));
+        previewResultText.setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8));
+        previewResultText.setVisibility(GONE);
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        prLp.topMargin = dp(context, 6);
+        form.addView(previewResultText, prLp);
+
+        previewBtn.setOnClickListener(v -> {
+            String draftName = nameInput.getText().toString().trim();
+            List<String> draftRules = VideoCategory.parseKeywords(keywordsInput.getText().toString());
+            VideoCategory draftCat = new VideoCategory("preview", draftName, draftRules, true, 0, 1L, 1L);
+            List<String> effective = draftCat.effectiveKeywords();
+            if (effective.isEmpty()) {
+                Toast.makeText(context, R.string.archive_category_name_empty, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            previewResultText.setVisibility(VISIBLE);
+            previewResultText.setText(R.string.rule_preview_scanning);
+            List<String> invalidRegexes = RuleMatcher.findInvalidRegexes(effective);
+
+            ARCHIVE_WORKER.execute(() -> {
+                LibraryMetadataHelper.Snapshot metaSnap = LibraryMetadataHelper.loadSnapshot(context, false);
+                Map<String, VideoSource> uniquePool = new LinkedHashMap<>();
+                for (ArchivedVideo av : archiveStore.getAllVideos()) {
+                    if (av != null && av.source != null) {
+                        uniquePool.putIfAbsent(CategoryArchiveStore.dedupeKeyOf(av.source), av.source);
+                    }
+                }
+                for (VideoSource s : playlistStore.getAll()) {
+                    if (s != null) {
+                        uniquePool.putIfAbsent(CategoryArchiveStore.dedupeKeyOf(s), s);
+                    }
+                }
+                for (DiscoveredVideo dv : discoveryStore.getActiveItems()) {
+                    if (dv != null && dv.source != null) {
+                        uniquePool.putIfAbsent(CategoryArchiveStore.dedupeKeyOf(dv.source), dv.source);
+                    }
+                }
+                int total = uniquePool.size();
+                int hitCount = 0;
+                List<String> sampleTitles = new ArrayList<>(5);
+                for (VideoSource source : uniquePool.values()) {
+                    long dur = metaSnap.knownDurationMs(source);
+                    if (draftCat.matchSource(source, dur) != null) {
+                        hitCount++;
+                        if (sampleTitles.size() < 5) {
+                            sampleTitles.add(source.title);
+                        }
+                    }
+                }
+                final int finalHits = hitCount;
+                post(() -> {
+                    StringBuilder sb = new StringBuilder();
+                    if (!invalidRegexes.isEmpty()) {
+                        sb.append(context.getString(R.string.rule_preview_invalid_regex,
+                                String.join(" ", invalidRegexes))).append('\n');
+                    }
+                    if (finalHits == 0) {
+                        sb.append(context.getString(R.string.rule_preview_none, total));
+                    } else {
+                        sb.append(context.getString(R.string.rule_preview_result, finalHits, total));
+                        for (String title : sampleTitles) {
+                            sb.append("\n• ").append(title);
+                        }
+                    }
+                    previewResultText.setText(sb.toString());
+                });
+            });
+        });
 
         Switch autoSwitch = styledSwitch(
                 context,
@@ -868,9 +1361,11 @@ public final class CategoryArchiveView extends FrameLayout {
         swLp.topMargin = dp(context, 10);
         form.addView(autoSwitch, swLp);
 
+        scroll.addView(form, new FrameLayout.LayoutParams(MATCH, WRAP));
+
         new AlertDialog.Builder(context)
                 .setTitle(existing == null ? R.string.archive_add_category_title : R.string.archive_edit_category_title)
-                .setView(form)
+                .setView(scroll)
                 .setPositiveButton(R.string.confirm, (dialog, which) -> {
                     String name = nameInput.getText().toString().trim();
                     if (name.isEmpty()) {

@@ -5,6 +5,7 @@ import static com.local.multivideo.core.PlayerTheme.*;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Bundle;
@@ -31,13 +32,17 @@ import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
 import com.local.multivideo.R;
@@ -70,10 +75,12 @@ final class VideoPane {
         void onToggleMaximize(VideoPane pane);
         void onPaneSelected(VideoPane pane);
         void onRequestSourceRefresh(VideoPane pane, VideoSource expiredSource, boolean manualRetry, Set<String> excludedUrls);
+        default void onRequestSeedResolve(VideoPane pane, VideoSource placeholderSource, String matchHint, boolean manualRetry) {}
         void onOpenSourcePage(String pageUrl);
         /** Fired once per source after the player actually starts advancing. */
         default void onActualPlayback(VideoPane pane) {}
         default void onStepRequested(VideoPane pane, int delta) {}
+        default void onVideoTransformChanged(VideoPane pane) {}
         boolean isSidebarOpen();
     }
 
@@ -83,7 +90,7 @@ final class VideoPane {
     private static final float DEFAULT_ASPECT_RATIO = 16f / 9f;
     private static final float MIN_ASPECT_RATIO = 0.2f;
     private static final float MAX_ASPECT_RATIO = 5f;
-    private static final int CORNER_RADIUS_DP = 6;
+    private static final int CORNER_RADIUS_DP = 10;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     static final AudioAttributes MEDIA_AUDIO = new AudioAttributes.Builder()
@@ -104,16 +111,19 @@ final class VideoPane {
     float x;
     float y;
     float width;
+    float explicitHeight;
     boolean maximized;
     boolean wasUserAdjusted;
     private boolean thumbnailMode;
     float restoreX;
     float restoreY;
     float restoreWidth;
+    float restoreExplicitHeight;
     boolean hasSavedRatios;
     float savedXRatio;
     float savedYRatio;
     float savedWidthRatio;
+    float savedHeightRatio;
 
     private final Context context;
     private final Runnable playbackChanged;
@@ -134,6 +144,7 @@ final class VideoPane {
     private final View gestureLayer;
     private final ImageView resizeHandle;
     private final PlayerView surface;
+    private final ImageView placeholderView;
     private final SeekBar progress;
     private final TextView timeLabel;
     private final ImageButton playButton;
@@ -149,10 +160,29 @@ final class VideoPane {
     private final TextView openPageButton;
     private final Runnable hideOverlay = () -> setOverlayVisible(false);
     private final Runnable retryThumbCapture = () -> capturePreviewFrame(true);
+    private final Runnable applyTransformTask = this::applyVideoTransform;
 
     private ExoPlayer player;
     private PlaybackTools tools;
     private float speed = 1f;
+    private Bitmap placeholderBitmap;
+    private boolean suspendedInBackground;
+    private int activePaneCount = 1;
+    private PlaybackProfile.VideoQualityCap appliedVideoCap;
+    private Boolean appliedAudioDisabled;
+    private VideoTransform videoTransform = VideoTransform.DEFAULT;
+    private final Matrix transformMatrix = new Matrix();
+    private int rawVideoWidth;
+    private int rawVideoHeight;
+    private float rawPixelRatio = 1f;
+    private int unappliedRotationDegrees;
+    private final View.OnLayoutChangeListener surfaceLayoutListener = (v, left, top, right, bottom,
+                                                                       oldLeft, oldTop, oldRight, oldBottom) -> {
+        if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)
+                || !videoTransform.isDefault() || unappliedRotationDegrees != 0) {
+            applyVideoTransform();
+        }
+    };
 
     float speed() { return speed; }
 
@@ -179,6 +209,8 @@ final class VideoPane {
     private boolean refreshingDeep;
     private boolean refreshFailed;
     private boolean resumeAfterRefresh;
+    private boolean pendingSeedResolve;
+    private String seedMatchHint;
     private final Set<String> failedStreamUrls = new LinkedHashSet<>();
     private boolean playingFromCache;
     private boolean bypassCacheOnce;
@@ -239,7 +271,19 @@ final class VideoPane {
         view.setForeground(idleBorder);
 
         surface = (PlayerView) LayoutInflater.from(context).inflate(R.layout.video_surface, view, false);
+        surface.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL);
+        surface.addOnLayoutChangeListener(surfaceLayoutListener);
+        View videoSurfaceView = surface.getVideoSurfaceView();
+        if (videoSurfaceView != null) {
+            videoSurfaceView.addOnLayoutChangeListener(surfaceLayoutListener);
+        }
         view.addView(surface, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        placeholderView = new ImageView(context);
+        placeholderView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        placeholderView.setVisibility(View.GONE);
+        placeholderView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        view.addView(placeholderView, new FrameLayout.LayoutParams(MATCH, MATCH));
 
         gestureLayer = new View(context);
         gestureLayer.setFocusable(true);
@@ -267,7 +311,8 @@ final class VideoPane {
         retryRefreshButton.setBackground(shape(context, ACCENT, 14, 0));
         retryRefreshButton.setOnClickListener(clicked -> {
             stageCallbacks.onBringToFront(this);
-            if (!refreshingLink && this.source != null && this.source.canRefreshFromPage()) {
+            if (!refreshingLink && this.source != null
+                    && (pendingSeedResolve || this.source.canRefreshFromPage())) {
                 beginSourceRefresh(true);
             }
         });
@@ -480,21 +525,36 @@ final class VideoPane {
             volumePopup.dismiss();
         }
         this.source = newSource;
+        this.pendingSeedResolve = false;
+        this.seedMatchHint = null;
         this.position = 0;
         this.knownDuration = 0;
         this.ended = false;
         this.playbackReported = false;
         this.thumbCaptured = false;
         view.removeCallbacks(retryThumbCapture);
+        surface.removeCallbacks(applyTransformTask);
+        this.suspendedInBackground = false;
+        clearPlaceholder();
         this.playbackIcon = null;
         this.playWhenStarted = false;
         this.aspectResolved = false;
+        this.rawVideoWidth = 0;
+        this.rawVideoHeight = 0;
+        this.rawPixelRatio = 1f;
+        this.unappliedRotationDegrees = 0;
+        this.explicitHeight = 0f;
+        this.videoTransform = VideoTransform.DEFAULT;
+        updateToolsButtonState();
+        applyVideoTransform();
         this.autoRefreshAttempted = false;
         this.refreshingLink = false;
         this.refreshingDeep = false;
         this.refreshFailed = false;
         this.resumeAfterRefresh = false;
         this.failedStreamUrls.clear();
+        this.appliedVideoCap = null;
+        this.appliedAudioDisabled = null;
 
         titleView.setText(newSource.title);
         closeButton.setContentDescription(context.getString(R.string.remove_video, newSource.title));
@@ -509,6 +569,8 @@ final class VideoPane {
             surface.setPlayer(null);
             ExoPlayer previous = player;
             player = null;
+            appliedVideoCap = null;
+            appliedAudioDisabled = null;
             previous.release();
             start();
         } else {
@@ -518,7 +580,116 @@ final class VideoPane {
     }
 
     float height() {
-        return width / aspectRatio;
+        return explicitHeight > 0f ? explicitHeight : width / aspectRatio;
+    }
+
+    boolean hasExplicitHeight() {
+        return explicitHeight > 0f;
+    }
+
+    float effectiveBoxAspect() {
+        if (explicitHeight > 0f && width > 0f) {
+            return Math.max(MIN_ASPECT_RATIO, Math.min(MAX_ASPECT_RATIO, width / explicitHeight));
+        }
+        return aspectRatio;
+    }
+
+    VideoTransform getVideoTransform() {
+        return videoTransform;
+    }
+
+    VideoTransform.ScaleMode getScaleMode() {
+        return videoTransform.scaleMode();
+    }
+
+    void setVideoTransform(VideoTransform next) {
+        VideoTransform resolved = next == null ? VideoTransform.DEFAULT : next;
+        if (resolved.equals(videoTransform)) {
+            return;
+        }
+        boolean rotationParityChanged = resolved.swapsDimensions() != videoTransform.swapsDimensions();
+        boolean scaleModeChanged = resolved.scaleMode() != videoTransform.scaleMode();
+        videoTransform = resolved;
+        updateToolsButtonState();
+        if (rotationParityChanged) {
+            recomputeAspectForRotation();
+        }
+        applyVideoTransform();
+        surface.post(applyTransformTask);
+        if (rotationParityChanged || scaleModeChanged) {
+            stageCallbacks.onVideoTransformChanged(this);
+        }
+    }
+
+    void setScaleMode(VideoTransform.ScaleMode mode) {
+        setVideoTransform(videoTransform.withScaleMode(mode));
+    }
+
+    void rotateClockwise90() {
+        setVideoTransform(videoTransform.rotateClockwise90());
+    }
+
+    void toggleMirrored() {
+        setVideoTransform(videoTransform.toggleMirrored());
+    }
+
+    void resetVideoTransform() {
+        setVideoTransform(VideoTransform.DEFAULT);
+    }
+
+    void setActivePaneCount(int count) {
+        int clamped = Math.max(1, count);
+        if (activePaneCount != clamped) {
+            activePaneCount = clamped;
+            applyTrackSelectionParameters();
+        }
+    }
+
+    void onMaximizeStateChanged() {
+        applyTrackSelectionParameters();
+    }
+
+    private void recomputeAspectForRotation() {
+        if (rawVideoWidth > 0 && rawVideoHeight > 0) {
+            float resolved = videoTransform.orientedAspectRatio(
+                    rawVideoWidth, rawVideoHeight, rawPixelRatio, unappliedRotationDegrees,
+                    MIN_ASPECT_RATIO, MAX_ASPECT_RATIO);
+            if (!Float.isNaN(resolved)) {
+                aspectRatio = resolved;
+                aspectResolved = true;
+                return;
+            }
+        }
+        if (aspectRatio > 0f) {
+            aspectRatio = Math.max(MIN_ASPECT_RATIO, Math.min(MAX_ASPECT_RATIO, 1f / aspectRatio));
+        }
+    }
+
+    void applyVideoTransform() {
+        View videoView = surface.getVideoSurfaceView();
+        if (!(videoView instanceof TextureView tv)) {
+            return;
+        }
+        int viewW = tv.getWidth();
+        int viewH = tv.getHeight();
+        if (viewW <= 0 || viewH <= 0) {
+            return;
+        }
+        videoTransform.applyToMatrix(
+                transformMatrix,
+                viewW,
+                viewH,
+                rawVideoWidth,
+                rawVideoHeight,
+                rawPixelRatio,
+                unappliedRotationDegrees);
+        tv.setTransform(transformMatrix);
+        tv.invalidate();
+    }
+
+    private void updateToolsButtonState() {
+        int color = videoTransform.isDefault() ? ON_VIDEO : ACCENT;
+        toolsButton.setImageDrawable(new ControlIcon(context, Symbol.MORE, color));
     }
 
     float right() {
@@ -531,6 +702,10 @@ final class VideoPane {
 
     boolean isAudible() {
         return soloOverride == null ? audible : soloOverride;
+    }
+
+    int volumePercent() {
+        return volumePercent;
     }
 
     // Solo only masks the saved mix. Switching or removing the solo pane leaves it intact.
@@ -550,12 +725,17 @@ final class VideoPane {
     }
 
     void applyBounds(float newX, float newY, float newWidth) {
+        applyBounds(newX, newY, newWidth, 0f);
+    }
+
+    void applyBounds(float newX, float newY, float newWidth, float newHeight) {
         x = newX;
         y = newY;
         width = newWidth;
+        explicitHeight = newHeight > 0f ? newHeight : 0f;
         placed = true;
         int pixelW = Math.max(1, Math.round(newWidth));
-        int pixelH = Math.max(1, Math.round(newWidth / aspectRatio));
+        int pixelH = Math.max(1, Math.round(height()));
         ViewGroup.LayoutParams current = view.getLayoutParams();
         if (!(current instanceof FrameLayout.LayoutParams lp)) {
             view.setLayoutParams(new FrameLayout.LayoutParams(pixelW, pixelH));
@@ -577,6 +757,8 @@ final class VideoPane {
             wideEnoughForTime = shouldShowTime;
             updateProgress();
         }
+        applyVideoTransform();
+        applyTrackSelectionParameters();
     }
 
     void captureRatios(int stageWidth, int stageHeight) {
@@ -586,6 +768,7 @@ final class VideoPane {
         savedXRatio = x / stageWidth;
         savedYRatio = y / stageHeight;
         savedWidthRatio = width / stageWidth;
+        savedHeightRatio = Math.min(1f, height() / stageHeight);
         hasSavedRatios = true;
     }
 
@@ -818,7 +1001,7 @@ final class VideoPane {
                 case MotionEvent.ACTION_MOVE -> {
                     float dx = event.getRawX() - startState[0];
                     float dy = event.getRawY() - startState[1];
-                    float ar = aspectRatio;
+                    float ar = effectiveBoxAspect();
                     float deltaW = (dx * ar * ar + dy * ar) / (ar * ar + 1f);
                     stageCallbacks.onCornerResizeTo(this, startState[2] + deltaW);
                     return true;
@@ -1123,6 +1306,12 @@ final class VideoPane {
     }
 
     void start() {
+        if (pendingSeedResolve) {
+            if (!refreshingLink) {
+                beginSourceRefresh(false);
+            }
+            return;
+        }
         if (player != null) {
             return;
         }
@@ -1157,8 +1346,32 @@ final class VideoPane {
         DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(context, httpFactory);
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(dataSourceFactory);
 
+        PlaybackProfile.BufferProfile bufferProfile = PlaybackProfile.bufferForPaneCount(activePaneCount);
+        DefaultLoadControl.Builder loadControlBuilder = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                        bufferProfile.minBufferMs(),
+                        bufferProfile.maxBufferMs(),
+                        bufferProfile.bufferForPlaybackMs(),
+                        bufferProfile.bufferForPlaybackAfterRebufferMs())
+                .setBackBuffer(bufferProfile.backBufferMs(), false);
+        if (bufferProfile.targetBufferBytes() > 0) {
+            loadControlBuilder
+                    .setTargetBufferBytes(bufferProfile.targetBufferBytes())
+                    .setPrioritizeTimeOverSizeThresholds(false);
+        }
+        DefaultLoadControl loadControl = loadControlBuilder.build();
+
+        DefaultTrackSelector trackSelector = new DefaultTrackSelector(context);
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+                .setExceedVideoConstraintsIfNecessary(true));
+
+        appliedVideoCap = null;
+        appliedAudioDisabled = null;
+        suspendedInBackground = false;
         player = new ExoPlayer.Builder(context, renderers)
                 .setMediaSourceFactory(mediaSourceFactory)
+                .setLoadControl(loadControl)
+                .setTrackSelector(trackSelector)
                 .setAudioAttributes(MEDIA_AUDIO, false)
                 .build();
         applyAudio();
@@ -1185,12 +1398,17 @@ final class VideoPane {
             public void onVideoSizeChanged(VideoSize videoSize) {
                 if (player == current) {
                     updateVideoAspectRatio(videoSize);
+                    applyVideoTransform();
+                    surface.post(applyTransformTask);
                 }
             }
 
             @Override
             public void onRenderedFirstFrame() {
                 if (player == current) {
+                    clearPlaceholder();
+                    applyVideoTransform();
+                    surface.post(applyTransformTask);
                     capturePreviewFrame(false);
                 }
             }
@@ -1238,10 +1456,14 @@ final class VideoPane {
                 if (!autoRefreshAttempted && !refreshingLink && isRefreshableError(error)) {
                     autoRefreshAttempted = true;
                     beginSourceRefresh(false);
+                } else {
+                    clearPlaceholder();
                 }
             }
         });
         surface.setPlayer(player);
+        applyVideoTransform();
+        surface.post(applyTransformTask);
         player.setMediaItem(playingFromCache ? source.toLocalMediaItem(cachedUri) : source.toMediaItem(), position);
         applyPlayRequest(playWhenStarted);
         player.prepare();
@@ -1280,6 +1502,8 @@ final class VideoPane {
             surface.setPlayer(null);
             ExoPlayer previous = player;
             player = null;
+            appliedVideoCap = null;
+            appliedAudioDisabled = null;
             previous.release();
         }
         start();
@@ -1289,20 +1513,17 @@ final class VideoPane {
         if (videoSize == null || videoSize.width <= 0 || videoSize.height <= 0) {
             return;
         }
-        int rawW = videoSize.width;
-        int rawH = videoSize.height;
-        int rotation = ((videoSize.unappliedRotationDegrees % 360) + 360) % 360;
-        if (rotation == 90 || rotation == 270) {
-            int swap = rawW;
-            rawW = rawH;
-            rawH = swap;
-        }
-        float pixelRatio = videoSize.pixelWidthHeightRatio > 0f ? videoSize.pixelWidthHeightRatio : 1f;
-        float resolved = (rawW * pixelRatio) / rawH;
-        if (Float.isNaN(resolved) || Float.isInfinite(resolved)) {
+        rawVideoWidth = videoSize.width;
+        rawVideoHeight = videoSize.height;
+        rawPixelRatio = videoSize.pixelWidthHeightRatio > 0f ? videoSize.pixelWidthHeightRatio : 1f;
+        unappliedRotationDegrees = VideoTransform.normalizeRotation(videoSize.unappliedRotationDegrees);
+
+        float resolved = videoTransform.orientedAspectRatio(
+                rawVideoWidth, rawVideoHeight, rawPixelRatio, unappliedRotationDegrees,
+                MIN_ASPECT_RATIO, MAX_ASPECT_RATIO);
+        if (Float.isNaN(resolved)) {
             return;
         }
-        resolved = Math.max(MIN_ASPECT_RATIO, Math.min(resolved, MAX_ASPECT_RATIO));
         if (!aspectResolved || Math.abs(resolved - aspectRatio) > 0.005f) {
             aspectRatio = resolved;
             aspectResolved = true;
@@ -1310,8 +1531,133 @@ final class VideoPane {
         }
     }
 
+    void suspendForWorkspaceExit(boolean releaseImmediately) {
+        if (volumePopup != null) {
+            volumePopup.dismiss();
+        }
+        setOverlayVisible(false);
+        setInteracting(false);
+        if (!suspendedInBackground) {
+            suspendedInBackground = true;
+            if (player != null) {
+                position = Math.max(0L, player.getCurrentPosition());
+                ended = hasEnded();
+                playWhenStarted = isPlayRequested();
+                capturePlaceholderFrame();
+            }
+        }
+        if (releaseImmediately) {
+            releasePlayerForBackground();
+        } else if (player != null) {
+            pausedForFocus = false;
+            player.setPlayWhenReady(false);
+            updateControls();
+        }
+    }
+
+    void releasePlayerForBackground() {
+        view.removeCallbacks(retryThumbCapture);
+        surface.removeCallbacks(applyTransformTask);
+        if (player == null) {
+            return;
+        }
+        if (!suspendedInBackground) {
+            suspendedInBackground = true;
+            position = Math.max(0L, player.getCurrentPosition());
+            ended = hasEnded();
+            playWhenStarted = isPlayRequested();
+        }
+        if (placeholderBitmap == null) {
+            capturePlaceholderFrame();
+        }
+        showPlaceholderIfReady();
+        pausedForFocus = false;
+        scrubbing = false;
+        appliedVideoCap = null;
+        appliedAudioDisabled = null;
+        surface.setPlayer(null);
+        ExoPlayer previous = player;
+        player = null;
+        previous.release();
+        updateControls();
+    }
+
+    void resumeFromWorkspaceEnter() {
+        boolean wasSuspended = suspendedInBackground;
+        suspendedInBackground = false;
+        if (player == null) {
+            start();
+            return;
+        }
+        clearPlaceholder();
+        if (wasSuspended) {
+            applyTrackSelectionParameters();
+            applyPlayRequest(playWhenStarted);
+            applyVideoTransform();
+            surface.post(applyTransformTask);
+            updateControls();
+        }
+    }
+
+    private void capturePlaceholderFrame() {
+        View videoView = surface.getVideoSurfaceView();
+        if (!(videoView instanceof TextureView tv) || !tv.isAvailable()) {
+            return;
+        }
+        int viewW = tv.getWidth();
+        int viewH = tv.getHeight();
+        if (viewW <= 0 || viewH <= 0) {
+            return;
+        }
+        int maxSide = 320;
+        float scale = Math.min(1f, maxSide / (float) Math.max(viewW, viewH));
+        int snapW = Math.max(2, Math.round(viewW * scale));
+        int snapH = Math.max(2, Math.round(viewH * scale));
+        Bitmap captured = tv.getBitmap(snapW, snapH);
+        if (captured == null) {
+            return;
+        }
+        if (MediaPreview.isDarkFrame(captured)) {
+            captured.recycle();
+            return;
+        }
+        Bitmap previous = placeholderBitmap;
+        placeholderBitmap = captured;
+        if (placeholderView.getVisibility() == View.VISIBLE) {
+            placeholderView.setImageBitmap(captured);
+        }
+        if (previous != null && previous != captured && !previous.isRecycled()) {
+            previous.recycle();
+        }
+    }
+
+    private void showPlaceholderIfReady() {
+        if (placeholderBitmap != null && !placeholderBitmap.isRecycled()) {
+            placeholderView.setScaleType(switch (videoTransform.scaleMode()) {
+                case ZOOM -> ImageView.ScaleType.CENTER_CROP;
+                case FIT -> ImageView.ScaleType.FIT_CENTER;
+                case FILL -> ImageView.ScaleType.FIT_XY;
+            });
+            placeholderView.setImageBitmap(placeholderBitmap);
+            placeholderView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void clearPlaceholder() {
+        placeholderView.setImageDrawable(null);
+        placeholderView.setVisibility(View.GONE);
+        if (placeholderBitmap != null) {
+            Bitmap toRecycle = placeholderBitmap;
+            placeholderBitmap = null;
+            if (!toRecycle.isRecycled()) {
+                toRecycle.recycle();
+            }
+        }
+    }
+
     void stop() {
         view.removeCallbacks(retryThumbCapture);
+        surface.removeCallbacks(applyTransformTask);
         if (volumePopup != null) {
             volumePopup.dismiss();
         }
@@ -1320,14 +1666,21 @@ final class VideoPane {
         refreshingLink = false;
         refreshingDeep = false;
         autoRefreshAttempted = false;
+        boolean wasSuspended = suspendedInBackground;
+        suspendedInBackground = false;
+        clearPlaceholder();
         if (player == null) {
             return;
         }
-        position = player.getCurrentPosition();
-        ended = hasEnded();
-        playWhenStarted = isPlayRequested();
+        if (!wasSuspended) {
+            position = player.getCurrentPosition();
+            ended = hasEnded();
+            playWhenStarted = isPlayRequested();
+        }
         pausedForFocus = false;
         scrubbing = false;
+        appliedVideoCap = null;
+        appliedAudioDisabled = null;
         surface.setPlayer(null);
         ExoPlayer previous = player;
         player = null;
@@ -1339,6 +1692,9 @@ final class VideoPane {
             onSourceRefreshFailed();
             return;
         }
+        boolean wasPendingResolve = pendingSeedResolve;
+        pendingSeedResolve = false;
+        seedMatchHint = null;
         refreshingLink = false;
         refreshingDeep = false;
         refreshFailed = false;
@@ -1351,7 +1707,11 @@ final class VideoPane {
             surface.setPlayer(null);
             ExoPlayer previous = player;
             player = null;
+            appliedVideoCap = null;
+            appliedAudioDisabled = null;
             previous.release();
+            start();
+        } else if (wasPendingResolve) {
             start();
         } else {
             updateControls();
@@ -1393,6 +1753,10 @@ final class VideoPane {
             resumeAfterRefresh = manualRetry || playWhenStarted;
         }
         updateControls();
+        if (pendingSeedResolve) {
+            stageCallbacks.onRequestSeedResolve(this, source, seedMatchHint, manualRetry);
+            return;
+        }
         Set<String> excluded = manualRetry
                 ? Collections.unmodifiableSet(new LinkedHashSet<>(failedStreamUrls))
                 : Collections.emptySet();
@@ -1425,6 +1789,12 @@ final class VideoPane {
         playWhenStarted = play;
         if (refreshingLink) {
             resumeAfterRefresh = play;
+            return;
+        }
+        if (pendingSeedResolve) {
+            if (play) {
+                beginSourceRefresh(true);
+            }
             return;
         }
         if (player == null) {
@@ -1514,8 +1884,44 @@ final class VideoPane {
             state.putFloat("xRatio", savedXRatio);
             state.putFloat("yRatio", savedYRatio);
             state.putFloat("widthRatio", savedWidthRatio);
+            if (savedHeightRatio > 0) state.putFloat("heightRatio", savedHeightRatio);
         }
+        state.putString("scaleMode", videoTransform.scaleMode().name());
+        state.putInt("rotationDegrees", videoTransform.rotationDegrees());
+        state.putBoolean("mirrored", videoTransform.mirrored());
         return state;
+    }
+
+    boolean isPendingSeedResolve() {
+        return pendingSeedResolve;
+    }
+
+    String getSeedMatchHint() {
+        return seedMatchHint;
+    }
+
+    void restoreSeed(CanvasSeed.Window window) {
+        pendingSeedResolve = window.source().isPageOnly();
+        seedMatchHint = window.source().matchHint();
+        Bundle state = new Bundle();
+        state.putBoolean("hasSavedRatios", true);
+        state.putBoolean("userAdjusted", true);
+        state.putBoolean("aspectResolved", true);
+        state.putFloat("xRatio", window.xRatio());
+        state.putFloat("yRatio", window.yRatio());
+        state.putFloat("widthRatio", window.widthRatio());
+        state.putFloat("heightRatio", window.heightRatio());
+        state.putFloat("aspectRatio", window.aspectRatio());
+        state.putString("scaleMode", window.transform().scaleMode().name());
+        state.putInt("rotationDegrees", window.transform().rotationDegrees());
+        state.putBoolean("mirrored", window.transform().mirrored());
+        CanvasSeed.Playback playback = window.playback();
+        if (playback != null) {
+            state.putLong("position", playback.position());
+            state.putBoolean("audible", playback.audible());
+            state.putInt("volume", playback.volume());
+        }
+        restore(state, true);
     }
 
     void restore(Bundle state, boolean wasAudible) {
@@ -1535,7 +1941,14 @@ final class VideoPane {
             savedXRatio = state.getFloat("xRatio", 0f);
             savedYRatio = state.getFloat("yRatio", 0f);
             savedWidthRatio = state.getFloat("widthRatio", 0.5f);
+            savedHeightRatio = state.getFloat("heightRatio", 0f);
         }
+        VideoTransform.ScaleMode savedScale = VideoTransform.ScaleMode.fromName(state.getString("scaleMode"));
+        int savedRotation = state.getInt("rotationDegrees", 0);
+        boolean savedMirrored = state.getBoolean("mirrored", false);
+        videoTransform = new VideoTransform(savedScale, savedRotation, savedMirrored);
+        updateToolsButtonState();
+        applyVideoTransform();
     }
 
     void updateProgress() {
@@ -1586,8 +1999,33 @@ final class VideoPane {
     private void applyAudio() {
         applyVolume();
         player.setHandleAudioBecomingNoisy(isAudible());
-        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, !isAudible()).build());
+        applyTrackSelectionParameters();
+    }
+
+    private void applyTrackSelectionParameters() {
+        if (player == null) {
+            return;
+        }
+        int paneW = Math.max(view.getWidth(), Math.round(width));
+        int paneH = Math.max(view.getHeight(), Math.round(height()));
+        PlaybackProfile.VideoQualityCap cap = PlaybackProfile.videoCapFor(
+                activePaneCount, paneW, paneH, maximized);
+        boolean audioDisabled = !isAudible();
+        if (cap.equals(appliedVideoCap) && appliedAudioDisabled != null && appliedAudioDisabled == audioDisabled) {
+            return;
+        }
+        appliedVideoCap = cap;
+        appliedAudioDisabled = audioDisabled;
+        TrackSelectionParameters.Builder builder = player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, audioDisabled);
+        if (cap.isUnlimited()) {
+            builder.clearVideoSizeConstraints()
+                    .setMaxVideoBitrate(Integer.MAX_VALUE);
+        } else {
+            builder.setMaxVideoSize(cap.maxWidth(), cap.maxHeight())
+                    .setMaxVideoBitrate(cap.maxBitrate());
+        }
+        player.setTrackSelectionParameters(builder.build());
     }
 
     private void applyVolume() {
@@ -1637,7 +2075,14 @@ final class VideoPane {
         int label = 0;
         boolean showRecoveryActions = false;
         if (refreshingLink) {
-            label = refreshingDeep ? R.string.refreshing_expired_link_deep : R.string.refreshing_expired_link;
+            if (pendingSeedResolve) {
+                label = refreshingDeep ? R.string.canvas_seed_resolving_deep : R.string.canvas_seed_resolving;
+            } else {
+                label = refreshingDeep ? R.string.refreshing_expired_link_deep : R.string.refreshing_expired_link;
+            }
+        } else if (pendingSeedResolve && refreshFailed) {
+            label = R.string.canvas_seed_resolve_failed;
+            showRecoveryActions = true;
         } else if (player != null) {
             PlaybackException error = player.getPlayerError();
             if (error != null) {

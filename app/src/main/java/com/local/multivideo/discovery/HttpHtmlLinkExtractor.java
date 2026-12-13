@@ -1,45 +1,52 @@
 package com.local.multivideo.discovery;
 
-import android.net.Uri;
 import android.webkit.CookieManager;
 
+import com.local.multivideo.sniffer.HttpPageVideoExtractor;
 import com.local.multivideo.sniffer.VideoSniffer;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 /**
- * Lightweight HTTP/HTML implementation of {@link PageLinkExtractor}.
+ * Fast HTTP/HTML implementation of {@link PageLinkExtractor}.
  *
- * <p>Fetches HTML directly with bounded memory, shares cookies with the built-in browser's
- * {@link CookieManager}, extracts same-site candidate links, merges duplicate thumbnail/title
- * anchors pointing to the same URL, and classifies them heuristically into category vs video
- * detail candidates.
- *
- * <p>TODO: When {@link Result#jsRenderedLikely} is true, callers can later fall back to an
- * offscreen WebView JS link extractor once implemented in {@link LinkExtractorRegistry}.
+ * <p>Upgraded capabilities:
+ * <ul>
+ *   <li>GZIP-aware fetching up to 1 MB with browser cookies and realistic mobile headers.</li>
+ *   <li>Anti-bot / challenge / SPA shell detection so {@link LinkExtractorRegistry} can seamlessly
+ *       fall back to {@link WebViewJsLinkExtractor}.</li>
+ *   <li>Dual-track detection: extracts direct video URLs and embedded player signals from raw HTML
+ *       before stripping scripts, so detail pages or player-bearing seeds are never missed.</li>
+ *   <li>Extracts links from {@code <a>}, {@code data-href}/{@code data-url}/{@code onclick}, and
+ *       embedded hydration/LD-JSON payloads, then applies {@link LinkPatternClusterer} to promote
+ *       repeated content-card URLs into {@link ExtractedLink.LinkKind#VIDEO_CANDIDATE}.</li>
+ * </ul>
  */
 public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     public static final String NAME = "http_html";
 
     private static final int CONNECT_TIMEOUT_MS = 6_000;
-    private static final int READ_TIMEOUT_MS = 8_000;
-    private static final int MAX_REDIRECTS = 4;
-    private static final int MAX_HTML_BYTES = 256 * 1024;
-    private static final int MAX_LINKS_PER_PAGE = 180;
-    private static final int CONTEXT_WINDOW_CHARS = 160;
+    private static final int READ_TIMEOUT_MS = 9_000;
+    private static final int MAX_REDIRECTS = 5;
+    private static final int MAX_HTML_BYTES = 1024 * 1024;
+    private static final int MAX_LINKS_PER_PAGE = 220;
+    private static final int CONTEXT_WINDOW_CHARS = 220;
 
     private static final Pattern STRIP_NOISE_BLOCKS = Pattern.compile(
             "<(script|style|noscript|svg|template)\\b[^>]*>[\\s\\S]*?</\\1>",
@@ -56,14 +63,23 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     private static final Pattern HREF_ATTR_PATTERN = Pattern.compile(
             "\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern DATA_LINK_ATTR_PATTERN = Pattern.compile(
+            "\\b(?:data-href|data-url|data-link|data-target-url)\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern ONCLICK_URL_PATTERN = Pattern.compile(
+            "\\bonclick\\s*=\\s*[\"'][^\"']*(?:location\\.href|window\\.open|location\\.assign)\\s*(?:=|\\()\\s*['\"]([^'\"]+)['\"]",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SCRIPT_JSON_LINK_PATTERN = Pattern.compile(
+            "\"(?:url|link|href|webUrl|detailUrl|videoUrl|pageUrl|playUrl)\"\\s*:\\s*\"((?:https?:\\\\?/\\\\?/|/)[^\"\\s]{4,320})\"",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile(
-            "\\b(?:title|aria-label)\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
+            "\\b(?:title|aria-label|data-title)\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern IMG_ALT_PATTERN = Pattern.compile(
             "<img\\b[^>]*\\balt\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern THUMB_HINT_PATTERN = Pattern.compile(
-            "<img\\b|\\bdata-(?:src|original|lazy|poster)\\s*=|background-image\\s*:",
+            "<img\\b|\\bdata-(?:src|original|lazy|poster|bg|thumb)\\s*=|background-image\\s*:",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern DURATION_HINT_PATTERN = Pattern.compile(
             "(?<!\\d)(?:\\d{1,2}:)?\\d{1,2}:\\d{2}(?!\\d)");
@@ -73,7 +89,10 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
             "charset\\s*=\\s*\"?([A-Za-z0-9._-]+)\"?",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SPA_SHELL_PATTERN = Pattern.compile(
-            "id\\s*=\\s*[\"'](?:app|root|__next|__nuxt)[\"']|__NEXT_DATA__|__NUXT__|window\\.__INITIAL_STATE__",
+            "id\\s*=\\s*[\"'](?:app|root|__next|__nuxt|main-app)[\"']|__NEXT_DATA__|__NUXT__|window\\.__INITIAL_STATE__|webpackChunk|vite/client",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern ANTI_BOT_PATTERN = Pattern.compile(
+            "cf-browser-verification|_cf_chl_opt|challenge-platform|just a moment|attention required!|enable javascript and cookies|checking your browser|ddos-guard|access denied",
             Pattern.CASE_INSENSITIVE);
 
     private static final String[] IGNORED_PATH_KEYWORDS = {
@@ -90,9 +109,11 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     };
 
     private static final String[] VIDEO_PATH_HINTS = {
-            "/video/", "/videos/", "/watch", "/play/", "/play?", "/vod/", "/vodplay/",
-            "/v/", "/av", "/bv", "/movie/", "/movies/", "/episode/", "/ep/", "/media/",
-            "/detail/", "/view/", "/clip/", "/shorts/"
+            "/video/", "/video-", "/videos/", "/watch", "/play/", "/play-", "/play?",
+            "/vod/", "/vod-", "/vodplay/", "/voddetail/", "/v/", "/v-", "/av", "/bv",
+            "/movie/", "/movies/", "/episode/", "/ep/", "/media/", "/detail/", "/detail-",
+            "/view/", "/view-", "/clip/", "/shorts/", "/reel/", "/reels/", "/film/",
+            "/anime/", "/drama/", "/tv/", "/show/"
     };
 
     private static final String[] CATEGORY_PATH_HINTS = {
@@ -129,23 +150,40 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
             throw new IOException("Unsupported URL for HttpHtmlLinkExtractor: " + url);
         }
         FetchResponse response = fetchHtml(url.trim(), headers);
-        return parseHtml(response.finalUrl, response.html);
+        if (response.httpStatus == 403 || response.httpStatus == 429 || response.httpStatus == 503) {
+            return new Result(response.finalUrl, extractTitle(response.html), Collections.emptyList(),
+                    NAME, true, response.httpStatus, true, false, Collections.emptyList());
+        }
+        return parseHtml(response.finalUrl, response.html, response.httpStatus);
     }
 
     /**
      * Pure HTML parsing entry point (also convenient for offline testing without network I/O).
      */
     Result parseHtml(String pageUrl, String rawHtml) {
+        return parseHtml(pageUrl, rawHtml, 200);
+    }
+
+    Result parseHtml(String pageUrl, String rawHtml, int httpStatus) {
         if (rawHtml == null || rawHtml.isBlank()) {
-            return new Result(pageUrl, "", List.of(), NAME, true);
+            return new Result(pageUrl, "", List.of(), NAME, true,
+                    httpStatus, httpStatus == 403 || httpStatus == 429 || httpStatus == 503,
+                    false, Collections.emptyList());
         }
 
         String pageTitle = extractTitle(rawHtml);
         String baseUrl = resolveBaseUrl(pageUrl, rawHtml);
         String pageHost = hostOf(baseUrl);
-        String cleanHtml = STRIP_NOISE_BLOCKS.matcher(rawHtml).replaceAll(" ");
 
+        boolean antiBot = detectAntiBotPage(rawHtml, pageTitle, httpStatus);
+        List<String> directVideoUrls = HttpPageVideoExtractor.extractMediaUrlsFromHtml(rawHtml, baseUrl);
+        boolean hasDirectVideoSignal = !directVideoUrls.isEmpty()
+                || HttpPageVideoExtractor.hasVideoPlayerSignal(rawHtml, baseUrl);
+
+        String cleanHtml = STRIP_NOISE_BLOCKS.matcher(rawHtml).replaceAll(" ");
         Map<String, ExtractedLink> mergedByUrl = new LinkedHashMap<>();
+
+        // 1. Standard <a> anchors with surrounding-card thumbnail & duration awareness
         Matcher matcher = ANCHOR_PATTERN.matcher(cleanHtml);
         while (matcher.find()) {
             String attrs = matcher.group(1);
@@ -172,38 +210,139 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
 
             int start = Math.max(0, matcher.start() - CONTEXT_WINDOW_CHARS);
             int end = Math.min(cleanHtml.length(), matcher.end() + CONTEXT_WINDOW_CHARS);
-            String contextText = cleanText(cleanHtml.substring(start, end));
-            if (contextText.length() > 220) {
-                contextText = contextText.substring(0, 220).trim();
+            String rawContextSlice = cleanHtml.substring(start, end);
+            String contextText = cleanText(rawContextSlice);
+            if (contextText.length() > 240) {
+                contextText = contextText.substring(0, 240).trim();
             }
 
-            boolean hasThumb = THUMB_HINT_PATTERN.matcher(innerHtml).find();
+            boolean hasThumb = THUMB_HINT_PATTERN.matcher(innerHtml).find()
+                    || THUMB_HINT_PATTERN.matcher(rawContextSlice).find();
             boolean hasDuration = DURATION_HINT_PATTERN.matcher(anchorText).find()
                     || DURATION_HINT_PATTERN.matcher(contextText).find();
             ExtractedLink.LinkKind kind = classifyLink(resolved, anchorText, hasDuration, hasThumb);
 
-            ExtractedLink candidate = new ExtractedLink(
-                    resolved, anchorText, contextText, hasDuration, hasThumb, kind);
-            ExtractedLink existing = mergedByUrl.get(resolved);
-            if (existing != null) {
-                mergedByUrl.put(resolved, existing.mergeWith(candidate));
-            } else if (mergedByUrl.size() < MAX_LINKS_PER_PAGE) {
-                mergedByUrl.put(resolved, candidate);
-            }
+            addOrMerge(mergedByUrl, new ExtractedLink(
+                    resolved, anchorText, contextText, hasDuration, hasThumb, kind));
         }
 
-        List<ExtractedLink> links = new ArrayList<>(mergedByUrl.values());
-        boolean jsRenderedLikely = links.size() < 4 && SPA_SHELL_PATTERN.matcher(rawHtml).find();
-        return new Result(pageUrl, pageTitle, links, NAME, jsRenderedLikely);
+        // 2. Non-<a> interactive elements (data-href / data-url / onclick)
+        extractAttributeLinks(cleanHtml, DATA_LINK_ATTR_PATTERN, pageUrl, baseUrl, pageHost, mergedByUrl);
+        extractAttributeLinks(cleanHtml, ONCLICK_URL_PATTERN, pageUrl, baseUrl, pageHost, mergedByUrl);
+
+        // 3. Embedded hydration / LD-JSON page links when <a> tags are sparse
+        if (mergedByUrl.size() < 20) {
+            extractScriptJsonLinks(rawHtml, pageUrl, baseUrl, pageHost, mergedByUrl);
+        }
+
+        // 4. URL skeleton clustering: automatically promote repeated content-card links
+        List<ExtractedLink> links = LinkPatternClusterer.promoteVideoCandidates(
+                new ArrayList<>(mergedByUrl.values()));
+
+        boolean jsRenderedLikely = antiBot
+                || (links.size() < 4 && !hasDirectVideoSignal && SPA_SHELL_PATTERN.matcher(rawHtml).find())
+                || (links.size() < 2 && !hasDirectVideoSignal && rawHtml.length() > 800);
+
+        return new Result(pageUrl, pageTitle, links, NAME, jsRenderedLikely,
+                httpStatus, antiBot, hasDirectVideoSignal, directVideoUrls);
+    }
+
+    private void extractAttributeLinks(String cleanHtml, Pattern pattern, String pageUrl,
+                                       String baseUrl, String pageHost,
+                                       Map<String, ExtractedLink> mergedByUrl) {
+        Matcher m = pattern.matcher(cleanHtml);
+        while (m.find() && mergedByUrl.size() < MAX_LINKS_PER_PAGE) {
+            String rawHref = firstNonNullGroup(m, 1, 2);
+            String resolved = resolveHttpUrl(baseUrl, rawHref);
+            if (resolved == null || isSelfPageUrl(pageUrl, resolved)) {
+                continue;
+            }
+            if (!isSameSiteHost(pageHost, hostOf(resolved)) || shouldSkipCandidateUrl(resolved)) {
+                continue;
+            }
+            int start = Math.max(0, m.start() - 180);
+            int end = Math.min(cleanHtml.length(), m.end() + 220);
+            String slice = cleanHtml.substring(start, end);
+            String contextText = cleanText(slice);
+            if (contextText.length() > 200) {
+                contextText = contextText.substring(0, 200).trim();
+            }
+            boolean hasThumb = THUMB_HINT_PATTERN.matcher(slice).find();
+            boolean hasDuration = DURATION_HINT_PATTERN.matcher(contextText).find();
+            ExtractedLink.LinkKind kind = classifyLink(resolved, contextText, hasDuration, hasThumb);
+            addOrMerge(mergedByUrl, new ExtractedLink(
+                    resolved, contextText.length() <= 80 ? contextText : contextText.substring(0, 80),
+                    contextText, hasDuration, hasThumb, kind));
+        }
+    }
+
+    private void extractScriptJsonLinks(String rawHtml, String pageUrl, String baseUrl,
+                                        String pageHost, Map<String, ExtractedLink> mergedByUrl) {
+        Matcher m = SCRIPT_JSON_LINK_PATTERN.matcher(rawHtml);
+        int added = 0;
+        while (m.find() && mergedByUrl.size() < MAX_LINKS_PER_PAGE && added < 60) {
+            String raw = m.group(1)
+                    .replace("\\/", "/")
+                    .replace("\\u002F", "/")
+                    .replace("\\u002f", "/");
+            if (HttpPageVideoExtractor.looksLikeMediaUrl(raw)) {
+                continue;
+            }
+            String resolved = resolveHttpUrl(baseUrl, raw);
+            if (resolved == null || isSelfPageUrl(pageUrl, resolved)) {
+                continue;
+            }
+            if (!isSameSiteHost(pageHost, hostOf(resolved)) || shouldSkipCandidateUrl(resolved)) {
+                continue;
+            }
+            ExtractedLink.LinkKind kind = classifyLink(resolved, "", false, false);
+            if (addOrMerge(mergedByUrl, new ExtractedLink(resolved, "", "", false, false, kind))) {
+                added++;
+            }
+        }
+    }
+
+    private static boolean addOrMerge(Map<String, ExtractedLink> map, ExtractedLink candidate) {
+        ExtractedLink existing = map.get(candidate.url);
+        if (existing != null) {
+            map.put(candidate.url, existing.mergeWith(candidate));
+            return false;
+        }
+        if (map.size() < MAX_LINKS_PER_PAGE) {
+            map.put(candidate.url, candidate);
+            return true;
+        }
+        return false;
+    }
+
+    static boolean detectAntiBotPage(String rawHtml, String pageTitle, int httpStatus) {
+        if (httpStatus == 403 || httpStatus == 429 || httpStatus == 503) {
+            return true;
+        }
+        String head = rawHtml.length() > 6000 ? rawHtml.substring(0, 6000) : rawHtml;
+        if (ANTI_BOT_PATTERN.matcher(head).find()) {
+            return true;
+        }
+        if (pageTitle != null && !pageTitle.isBlank()) {
+            String lowerTitle = pageTitle.toLowerCase(Locale.ROOT);
+            return lowerTitle.contains("just a moment")
+                    || lowerTitle.contains("attention required")
+                    || lowerTitle.contains("access denied")
+                    || lowerTitle.contains("verify you are human")
+                    || lowerTitle.contains("安全验证");
+        }
+        return false;
     }
 
     private static final class FetchResponse {
         final String finalUrl;
         final String html;
+        final int httpStatus;
 
-        FetchResponse(String finalUrl, String html) {
+        FetchResponse(String finalUrl, String html, int httpStatus) {
             this.finalUrl = finalUrl;
             this.html = html;
+            this.httpStatus = httpStatus;
         }
     }
 
@@ -220,13 +359,16 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
                 conn.setReadTimeout(READ_TIMEOUT_MS);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("User-Agent", ua);
-                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5");
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
                 conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+                conn.setRequestProperty("Accept-Encoding", "gzip");
+                conn.setRequestProperty("Upgrade-Insecure-Requests", "1");
 
                 if (headers != null) {
                     for (Map.Entry<String, String> entry : headers.entrySet()) {
                         if (entry.getKey() != null && !entry.getKey().isBlank()
-                                && entry.getValue() != null && !entry.getValue().isBlank()) {
+                                && entry.getValue() != null && !entry.getValue().isBlank()
+                                && !"Accept-Encoding".equalsIgnoreCase(entry.getKey())) {
                             conn.setRequestProperty(entry.getKey(), entry.getValue());
                         }
                     }
@@ -251,18 +393,33 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
                     currentUrl = nextUrl;
                     continue;
                 }
+
+                if (code == 403 || code == 429 || code == 503) {
+                    InputStream errStream = conn.getErrorStream();
+                    String errHtml = "";
+                    if (errStream != null) {
+                        boolean isGzip = "gzip".equalsIgnoreCase(conn.getContentEncoding());
+                        byte[] errBytes = readBoundedBytes(isGzip ? new GZIPInputStream(errStream) : errStream, 32 * 1024);
+                        errHtml = new String(errBytes, StandardCharsets.UTF_8);
+                    }
+                    return new FetchResponse(currentUrl, errHtml, code);
+                }
+
                 if (code < 200 || code >= 300) {
                     throw new IOException("HTTP " + code + " fetching " + currentUrl);
                 }
 
                 String contentType = conn.getContentType();
                 if (contentType != null && !isHtmlContentType(contentType)) {
-                    return new FetchResponse(currentUrl, "");
+                    return new FetchResponse(currentUrl, "", code);
                 }
 
-                byte[] bytes = readBoundedBytes(conn.getInputStream(), MAX_HTML_BYTES);
+                InputStream rawStream = conn.getInputStream();
+                boolean isGzip = "gzip".equalsIgnoreCase(conn.getContentEncoding());
+                InputStream decodedStream = isGzip ? new GZIPInputStream(rawStream) : rawStream;
+                byte[] bytes = readBoundedBytes(decodedStream, MAX_HTML_BYTES);
                 Charset charset = detectCharset(contentType, bytes);
-                return new FetchResponse(currentUrl, new String(bytes, charset));
+                return new FetchResponse(currentUrl, new String(bytes, charset), code);
             } finally {
                 if (conn != null) {
                     conn.disconnect();
@@ -280,7 +437,8 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         String lower = contentType.toLowerCase(Locale.ROOT);
         return lower.contains("text/html")
                 || lower.contains("application/xhtml")
-                || lower.contains("text/plain");
+                || lower.contains("text/plain")
+                || lower.contains("application/xml");
     }
 
     private static byte[] readBoundedBytes(InputStream in, int maxBytes) throws IOException {
@@ -336,12 +494,15 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     private static String getBrowserCookieSafely(String url) {
         try {
             return CookieManager.getInstance().getCookie(url);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return null;
         }
     }
 
     private static String extractTitle(String html) {
+        if (html == null || html.isBlank()) {
+            return "";
+        }
         Matcher m = TITLE_PATTERN.matcher(html);
         if (m.find()) {
             return cleanText(m.group(1));
@@ -417,12 +578,15 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         }
     }
 
-    private static String hostOf(String url) {
+    static String hostOf(String url) {
         if (url == null || url.isBlank()) {
             return "";
         }
         try {
-            String host = Uri.parse(url).getHost();
+            String host = URI.create(url.trim()).getHost();
+            if (host == null || host.isBlank()) {
+                host = new URL(url.trim()).getHost();
+            }
             return host == null ? "" : host.toLowerCase(Locale.ROOT);
         } catch (Exception ignored) {
             return "";
@@ -455,7 +619,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         return secondLast + "." + last;
     }
 
-    private static boolean isSelfPageUrl(String pageUrl, String candidateUrl) {
+    static boolean isSelfPageUrl(String pageUrl, String candidateUrl) {
         return stripTrailingSlash(pageUrl).equalsIgnoreCase(stripTrailingSlash(candidateUrl));
     }
 
@@ -466,7 +630,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
     }
 
-    private static boolean shouldSkipCandidateUrl(String url) {
+    static boolean shouldSkipCandidateUrl(String url) {
         String lower = url.toLowerCase(Locale.ROOT);
         int queryIdx = lower.indexOf('?');
         String pathPart = queryIdx >= 0 ? lower.substring(0, queryIdx) : lower;
@@ -486,7 +650,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     static ExtractedLink.LinkKind classifyLink(String url, String anchorText,
                                                boolean hasDuration, boolean hasThumb) {
         String lowerUrl = url.toLowerCase(Locale.ROOT);
-        if (VideoSniffer.detectMimeFromUrl(Uri.parse(url)) != null) {
+        if (HttpPageVideoExtractor.looksLikeMediaUrl(url)) {
             return ExtractedLink.LinkKind.VIDEO_CANDIDATE;
         }
         for (String hint : VIDEO_PATH_HINTS) {
@@ -509,9 +673,11 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         }
 
         String lowerText = anchorText == null ? "" : anchorText.toLowerCase(Locale.ROOT).trim();
-        if (!lowerText.isEmpty() && lowerText.length() <= 16) {
+        // Only treat short, non-thumbnail text links as category/navigation entries so video cards
+        // whose titles include words like "精选"/"合集"/"热门"/"最新" are never misclassified as categories.
+        if (!hasThumb && !lowerText.isEmpty() && lowerText.length() <= 10) {
             for (String hint : CATEGORY_TEXT_HINTS) {
-                if (lowerText.contains(hint)) {
+                if (lowerText.equals(hint) || (lowerText.length() <= 6 && lowerText.contains(hint))) {
                     return ExtractedLink.LinkKind.CATEGORY;
                 }
             }

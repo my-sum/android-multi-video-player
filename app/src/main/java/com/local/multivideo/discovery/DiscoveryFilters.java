@@ -47,7 +47,7 @@ public final class DiscoveryFilters {
         }
         String text = title == null ? "" : title.toLowerCase(Locale.ROOT);
         for (String keyword : words) if (text.contains(keyword)) return true;
-        for (VideoCategory category : categories) if (category.matchTitle(title) != null) return true;
+        for (VideoCategory category : categories) if (category.matchContext(title, url, url, -1L) != null) return true;
         return false;
     }
 

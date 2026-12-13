@@ -11,6 +11,8 @@ import android.net.Uri;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Unlimited local SQLite store for browser history with indexed ordering and keyword search.
@@ -29,10 +31,17 @@ final class BrowserHistoryStore extends SQLiteOpenHelper {
     }
 
     private static final String DB_NAME = "browser_history.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
     private static final String TABLE = "history";
 
+    private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "browser-history-io");
+        t.setDaemon(true);
+        return t;
+    });
+
     private static volatile BrowserHistoryStore instance;
+    private final Object writeLock = new Object();
 
     static BrowserHistoryStore get(Context context) {
         if (instance == null) {
@@ -50,13 +59,19 @@ final class BrowserHistoryStore extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.enableWriteAheadLogging();
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE + " ("
                 + "url_key TEXT PRIMARY KEY, "
                 + "url TEXT NOT NULL, "
                 + "title TEXT NOT NULL, "
                 + "visited_at INTEGER NOT NULL)");
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_visited_at ON " + TABLE + " (visited_at DESC)");
+        ensureIndexes(db);
     }
 
     @Override
@@ -64,7 +79,29 @@ final class BrowserHistoryStore extends SQLiteOpenHelper {
         onCreate(db);
     }
 
-    synchronized void record(String title, String url, long visitedAt) {
+    private static void ensureIndexes(SQLiteDatabase db) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_visited_at ON " + TABLE + " (visited_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_url ON " + TABLE + " (url)");
+    }
+
+    static void runAsync(Runnable task) {
+        if (task == null) {
+            return;
+        }
+        IO_EXECUTOR.execute(() -> {
+            try {
+                task.run();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    void recordAsync(String title, String url) {
+        final long now = System.currentTimeMillis();
+        runAsync(() -> record(title, url, now));
+    }
+
+    void record(String title, String url, long visitedAt) {
         if (url == null) {
             return;
         }
@@ -76,57 +113,63 @@ final class BrowserHistoryStore extends SQLiteOpenHelper {
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
             return;
         }
-        SQLiteDatabase db = getWritableDatabase();
-        String existingTitle = null;
-        try (Cursor c = db.query(TABLE, new String[]{"title"}, "url_key = ?", new String[]{lower},
-                null, null, null, "1")) {
-            if (c.moveToFirst()) {
-                existingTitle = c.getString(0);
+        synchronized (writeLock) {
+            SQLiteDatabase db = getWritableDatabase();
+            String existingTitle = null;
+            try (Cursor c = db.query(TABLE, new String[]{"title"}, "url_key = ?", new String[]{lower},
+                    null, null, null, "1")) {
+                if (c.moveToFirst()) {
+                    existingTitle = c.getString(0);
+                }
             }
-        }
-        String cleanTitle;
-        if (title != null && !title.isBlank() && !"about:blank".equalsIgnoreCase(title.trim())) {
-            cleanTitle = title.trim();
-        } else if (existingTitle != null && !existingTitle.isBlank()) {
-            cleanTitle = existingTitle;
-        } else {
-            cleanTitle = hostOrUrl(cleanUrl);
-        }
+            String cleanTitle;
+            if (title != null && !title.isBlank() && !"about:blank".equalsIgnoreCase(title.trim())) {
+                cleanTitle = title.trim();
+            } else if (existingTitle != null && !existingTitle.isBlank()) {
+                cleanTitle = existingTitle;
+            } else {
+                cleanTitle = hostOrUrl(cleanUrl);
+            }
 
-        ContentValues values = new ContentValues();
-        values.put("url_key", lower);
-        values.put("url", cleanUrl);
-        values.put("title", cleanTitle);
-        values.put("visited_at", visitedAt > 0L ? visitedAt : System.currentTimeMillis());
-        db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+            ContentValues values = new ContentValues();
+            values.put("url_key", lower);
+            values.put("url", cleanUrl);
+            values.put("title", cleanTitle);
+            values.put("visited_at", visitedAt > 0L ? visitedAt : System.currentTimeMillis());
+            db.insertWithOnConflict(TABLE, null, values, SQLiteDatabase.CONFLICT_REPLACE);
+        }
     }
 
     void record(String title, String url) {
         record(title, url, System.currentTimeMillis());
     }
 
-    synchronized List<Entry> getRecent(int limit) {
+    List<Entry> getRecent(int limit) {
         return query(null, limit);
     }
 
-    synchronized List<Entry> search(String keyword) {
+    List<Entry> search(String keyword) {
         return query(keyword, -1);
     }
 
-    synchronized int count() {
+    int count() {
         return (int) DatabaseUtils.queryNumEntries(getReadableDatabase(), TABLE);
     }
 
-    synchronized void remove(String url) {
+    void remove(String url) {
         if (url == null || url.isBlank()) {
             return;
         }
         String key = url.trim().toLowerCase(Locale.ROOT);
-        getWritableDatabase().delete(TABLE, "url_key = ?", new String[]{key});
+        synchronized (writeLock) {
+            getWritableDatabase().delete(TABLE, "url_key = ?", new String[]{key});
+        }
     }
 
-    synchronized void clear() {
-        getWritableDatabase().delete(TABLE, null, null);
+    void clear() {
+        synchronized (writeLock) {
+            getWritableDatabase().delete(TABLE, null, null);
+        }
     }
 
     private List<Entry> query(String keyword, int limit) {

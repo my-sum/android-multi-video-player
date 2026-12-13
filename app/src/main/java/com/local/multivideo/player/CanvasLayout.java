@@ -5,6 +5,20 @@ final class CanvasLayout {
     static final int AUTO = 0, STACK = 1, FOCUS = 2, COMPACT = 3, GRID = 4;
     private CanvasLayout() {}
 
+    static Box restore(float w, float h, float xRatio, float yRatio, float widthRatio,
+                       float heightRatio, float aspect, boolean cropped) {
+        float width = Math.max(1, Math.min(w * widthRatio, w));
+        // Old saved canvases only have a width. Derive their height as before.
+        if (heightRatio <= 0) width = Math.min(width, h * aspect);
+        float height = heightRatio > 0 ? Math.max(1, Math.min(h * heightRatio, h)) : width / aspect;
+        float x = Math.max(0, Math.min(xRatio * w, w - width));
+        float y = Math.max(0, Math.min(yRatio * h, h - height));
+        if (cropped) return new Box(x, y, width, height);
+        float fitW = Math.min(width, height * aspect);
+        float fitH = fitW / aspect;
+        return new Box(x + (width - fitW) / 2, y + (height - fitH) / 2, fitW, fitH);
+    }
+
     static Box cell(int mode, float w, float h, float gap, int index, int count, float[] ratios) {
         boolean wide = w > h;
         gap = Math.max(0, Math.min(gap, Math.min(w, h) / (2f * count)));

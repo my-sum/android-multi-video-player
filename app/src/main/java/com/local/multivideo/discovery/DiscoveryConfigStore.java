@@ -226,6 +226,14 @@ public final class DiscoveryConfigStore {
         }
     }
 
+    /** Atomically enqueues a page's extracted candidates in a single SQLite transaction if seed is still current. */
+    synchronized int enqueueBatchIfCurrent(DiscoverySeed seed, List<DiscoveryStore.FrontierCandidate> candidates) {
+        if (candidates == null || candidates.isEmpty() || findById(seed.id) != seed) {
+            return 0;
+        }
+        return discovery.enqueueFrontier(seed.id, candidates, settings.categoryRevisitCooldownMs);
+    }
+
     synchronized void prepareIfCurrent(DiscoverySeed seed, long cooldownMs) {
         if (findById(seed.id) == seed) {
             discovery.seedFrontierIfNeeded(seed, cooldownMs);

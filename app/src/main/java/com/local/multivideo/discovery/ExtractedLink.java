@@ -27,6 +27,14 @@ public final class ExtractedLink {
         this.kind = kind == null ? LinkKind.UNKNOWN : kind;
     }
 
+    ExtractedLink withKind(LinkKind newKind) {
+        if (newKind == null || newKind == this.kind) {
+            return this;
+        }
+        return new ExtractedLink(this.url, this.anchorText, this.contextText,
+                this.hasDurationHint, this.hasThumbnailHint, newKind);
+    }
+
     /**
      * Merges duplicate occurrences of the same URL on a page (e.g. a video card having
      * one anchor wrapping the thumbnail and a second anchor wrapping the title text).

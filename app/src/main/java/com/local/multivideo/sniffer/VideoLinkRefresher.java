@@ -85,12 +85,17 @@ public final class VideoLinkRefresher {
         final Object tag;
         final VideoSource originalSource;
         final Set<String> excludedUrls;
+        final boolean initialResolve;
+        final String matchHint;
         final Callback callback;
 
-        Waiter(Object tag, VideoSource originalSource, Set<String> excludedUrls, Callback callback) {
+        Waiter(Object tag, VideoSource originalSource, Set<String> excludedUrls,
+               boolean initialResolve, String matchHint, Callback callback) {
             this.tag = tag;
             this.originalSource = originalSource;
             this.excludedUrls = excludedUrls == null ? Collections.emptySet() : new LinkedHashSet<>(excludedUrls);
+            this.initialResolve = initialResolve;
+            this.matchHint = matchHint;
             this.callback = callback;
         }
     }
@@ -132,7 +137,38 @@ public final class VideoLinkRefresher {
             mainHandler.post(callback::onRefreshFailed);
             return;
         }
-        runOnMain(() -> enqueueLocked(tag, expiredSource, pageUrl, preferJsFallback, excludedUrls, callback));
+        runOnMain(() -> enqueueLocked(tag, expiredSource, pageUrl, preferJsFallback, excludedUrls, false, null, callback));
+    }
+
+    /**
+     * Resolves a stream URL for a page-only lite seed that only carries {@code pageUrl}
+     * (and an optional compact {@code matchHint}).
+     */
+    public void resolveFromPage(
+            Object tag,
+            VideoSource placeholderSource,
+            String matchHint,
+            boolean preferJsFallback,
+            Set<String> excludedUrls,
+            Callback callback) {
+        if (callback == null) {
+            return;
+        }
+        if (destroyed || placeholderSource == null || placeholderSource.pageUrl == null
+                || placeholderSource.pageUrl.isBlank()) {
+            mainHandler.post(callback::onRefreshFailed);
+            return;
+        }
+        String pageUrl = placeholderSource.pageUrl.trim();
+        Uri parsed = Uri.parse(pageUrl);
+        String scheme = parsed.getScheme();
+        if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                || VideoSniffer.detectMimeFromUrl(parsed) != null) {
+            mainHandler.post(callback::onRefreshFailed);
+            return;
+        }
+        runOnMain(() -> enqueueLocked(tag, placeholderSource, pageUrl, preferJsFallback, excludedUrls,
+                true, matchHint, callback));
     }
 
     public void cancelForTag(Object tag) {
@@ -203,6 +239,8 @@ public final class VideoLinkRefresher {
             String pageUrl,
             boolean preferJsFallback,
             Set<String> excludedUrls,
+            boolean initialResolve,
+            String matchHint,
             Callback callback) {
         if (destroyed) {
             callback.onRefreshFailed();
@@ -211,11 +249,11 @@ public final class VideoLinkRefresher {
         PendingJob existing = jobsByPageUrl.get(pageUrl);
         if (existing != null) {
             existing.waiters.removeIf(w -> w.tag == tag);
-            existing.waiters.add(new Waiter(tag, expiredSource, excludedUrls, callback));
+            existing.waiters.add(new Waiter(tag, expiredSource, excludedUrls, initialResolve, matchHint, callback));
             return;
         }
         PendingJob job = new PendingJob(pageUrl, expiredSource, preferJsFallback);
-        job.waiters.add(new Waiter(tag, expiredSource, excludedUrls, callback));
+        job.waiters.add(new Waiter(tag, expiredSource, excludedUrls, initialResolve, matchHint, callback));
         jobsByPageUrl.put(pageUrl, job);
         queue.addLast(job);
         pumpNext();
@@ -307,14 +345,29 @@ public final class VideoLinkRefresher {
         List<Waiter> unresolved = new ArrayList<>();
         List<Waiter> snapshot = new ArrayList<>(job.waiters);
         for (Waiter waiter : snapshot) {
-            VideoSource best = pickBestCandidate(
-                    waiter.originalSource,
-                    hits,
-                    waiter.excludedUrls,
-                    fromWebViewStage ? sniffer : null);
+            VideoSource best = waiter.initialResolve
+                    ? pickBestForSeedResolve(
+                            waiter.originalSource,
+                            waiter.matchHint,
+                            hits,
+                            waiter.excludedUrls,
+                            fromWebViewStage ? sniffer : null)
+                    : pickBestCandidate(
+                            waiter.originalSource,
+                            hits,
+                            waiter.excludedUrls,
+                            fromWebViewStage ? sniffer : null);
             if (best != null) {
                 job.waiters.remove(waiter);
-                waiter.callback.onRefreshed(waiter.originalSource.withRefreshedStream(best));
+                VideoSource refreshed = waiter.originalSource.withRefreshedStream(best);
+                if (waiter.initialResolve && best.title != null && !best.title.isBlank()
+                        && !best.title.equals(waiter.originalSource.title)) {
+                    refreshed = new VideoSource(
+                            refreshed.id, refreshed.sourceType, refreshed.uri, best.title,
+                            refreshed.mimeType, refreshed.headers, refreshed.pageUrl,
+                            refreshed.posterUrl, refreshed.detectedAt);
+                }
+                waiter.callback.onRefreshed(refreshed);
             } else {
                 unresolved.add(waiter);
             }
@@ -425,6 +478,34 @@ public final class VideoLinkRefresher {
                     changed));
         }
         int index = RefreshMatch.selectCandidate(origCand, candidates, excludedUrls);
+        return index >= 0 ? hits.get(index) : null;
+    }
+
+    private static VideoSource pickBestForSeedResolve(
+            VideoSource placeholder,
+            String matchHint,
+            List<VideoSource> hits,
+            Set<String> excludedUrls,
+            PageVideoSniffer activeSniffer) {
+        if (placeholder == null || hits == null || hits.isEmpty()) {
+            return null;
+        }
+        List<RefreshMatch.Candidate> candidates = new ArrayList<>(hits.size());
+        for (VideoSource hit : hits) {
+            if (hit == null || hit.uri == null || !hit.isNetwork()) {
+                candidates.add(null);
+                continue;
+            }
+            boolean fromWebView = activeSniffer != null && activeSniffer.isLiveWebViewHit(hit);
+            candidates.add(new RefreshMatch.Candidate(
+                    hit.uri.toString(),
+                    fingerprint(hit),
+                    formatFamilyOf(hit),
+                    fromWebView,
+                    true));
+        }
+        String formatFamily = placeholder.mimeType == null ? "OTHER" : formatFamilyOf(placeholder);
+        int index = RefreshMatch.selectForSeedResolve(matchHint, formatFamily, candidates, excludedUrls);
         return index >= 0 ? hits.get(index) : null;
     }
 
