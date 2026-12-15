@@ -34,7 +34,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 
 /**
  * Offscreen WebView JS-capable {@link PageLinkExtractor} used as an adaptive fallback when
@@ -53,9 +52,6 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
     private static final long FINAL_PROBE_DELAY_MS = 5_500L;
     private static final int MAX_LINKS = 220;
     private static final int SUFFICIENT_LINKS = 6;
-
-    private static final Pattern DURATION_HINT_PATTERN = Pattern.compile(
-            "(?<!\\d)(?:\\d{1,2}:)?\\d{1,2}:\\d{2}(?!\\d)");
 
     private static final String[] BLOCKED_EXTENSIONS = {
             ".woff", ".woff2", ".ttf", ".otf", ".eot",
@@ -108,34 +104,62 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
                 }
                 return false;
               }
+              function isInNavChrome(el) {
+                var cur = el;
+                for (var d = 0; d < 6 && cur; d++) {
+                  var tag = (cur.tagName || '').toLowerCase();
+                  if (tag === 'nav' || tag === 'header' || tag === 'footer' || tag === 'aside') return true;
+                  var role = (cur.getAttribute && cur.getAttribute('role')) ? cur.getAttribute('role').toLowerCase() : '';
+                  if (role === 'navigation' || role === 'banner' || role === 'contentinfo') return true;
+                  var cls = (cur.className && typeof cur.className === 'string') ? cur.className.toLowerCase() : '';
+                  if (cls.indexOf('navbar') >= 0 || cls.indexOf('footer') >= 0 || cls.indexOf('breadcrumb') >= 0) return true;
+                  cur = cur.parentElement;
+                }
+                return false;
+              }
               var links = [];
               var seen = Object.create(null);
               function pushCandidate(rawHref, el) {
                 var u = absUrl(rawHref);
                 if (!u || links.length >= 260) return;
                 var card = findCard(el);
-                var text = clean(el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('aria-label') || '');
-                if (!text) {
-                  var img = el.querySelector ? el.querySelector('img[alt]') : null;
-                  if (img) text = clean(img.getAttribute('alt') || '');
+                var titleAttr = clean(el.getAttribute('title') || el.getAttribute('aria-label') || '');
+                var imgAlt = '';
+                var img = el.querySelector ? el.querySelector('img[alt]') : null;
+                if (!img && card && card.querySelector) img = card.querySelector('img[alt]');
+                if (img) imgAlt = clean(img.getAttribute('alt') || '');
+                var altOrTitle = imgAlt || titleAttr;
+                var text = clean(el.innerText || el.textContent || titleAttr || '');
+                if (!text && imgAlt) {
+                  text = imgAlt;
                 }
                 if (!text && card) {
                   var heading = card.querySelector ? card.querySelector('h1,h2,h3,h4,h5,[class*="title"],[class*="name"]') : null;
                   if (heading) text = clean(heading.innerText || heading.textContent || '');
                 }
+                var desc = '';
+                if (card && card.querySelector) {
+                  var descEl = card.querySelector('[class*="desc"],[class*="summary"],[class*="intro"],p');
+                  if (descEl) desc = clean(descEl.innerText || descEl.textContent || '');
+                }
+                if (desc.length > 160) desc = desc.substring(0, 160);
                 var ctx = clean((card ? (card.innerText || card.textContent) : text) || '');
                 if (ctx.length > 240) ctx = ctx.substring(0, 240);
                 if (text.length > 160) text = text.substring(0, 160);
                 var thumb = hasImgIn(el) || hasImgIn(card);
+                var nav = isInNavChrome(el);
                 var key = u;
                 if (seen[key]) {
                   var prev = seen[key];
                   if (text.length > prev.t.length) prev.t = text;
                   if (ctx.length > prev.c.length) prev.c = ctx;
+                  if (altOrTitle.length > prev.a.length) prev.a = altOrTitle;
+                  if (desc.length > prev.d.length) prev.d = desc;
                   if (thumb) prev.i = true;
+                  if (!nav) prev.n = false;
                   return;
                 }
-                var item = { u: u, t: text, c: ctx, i: thumb };
+                var item = { u: u, t: text, c: ctx, i: thumb, n: nav, a: altOrTitle, d: desc };
                 seen[key] = item;
                 links.push(item);
               }
@@ -177,9 +201,13 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
                   break;
                 }
               }
+              var metaDescEl = document.querySelector('meta[name="description"], meta[property="og:description"], meta[name="twitter:description"]');
+              var metaDesc = metaDescEl ? clean(metaDescEl.getAttribute('content') || '') : '';
+              if (metaDesc.length > 160) metaDesc = metaDesc.substring(0, 160);
               var payload = JSON.stringify({
                 finalUrl: window.location.href || '',
                 title: clean(document.title || ''),
+                description: metaDesc,
                 links: links,
                 directVideos: videos,
                 hasPlayer: hasPlayer
@@ -475,6 +503,7 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
             JSONObject root = new JSONObject(payloadJson);
             String finalUrl = root.optString("finalUrl", "").trim();
             String pageTitle = root.optString("title", "").trim();
+            String pageDescription = root.optString("description", "").trim();
             String pageHost = HttpHtmlLinkExtractor.hostOf(finalUrl);
 
             Map<String, ExtractedLink> merged = new LinkedHashMap<>();
@@ -493,11 +522,20 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
                     }
                     String text = item.optString("t", "").trim();
                     String ctx = item.optString("c", "").trim();
+                    String altOrTitle = item.optString("a", "").trim();
+                    String cardDesc = item.optString("d", "").trim();
                     boolean hasThumb = item.optBoolean("i", false);
-                    boolean hasDuration = DURATION_HINT_PATTERN.matcher(text).find()
-                            || DURATION_HINT_PATTERN.matcher(ctx).find();
-                    ExtractedLink.LinkKind kind = HttpHtmlLinkExtractor.classifyLink(url, text, hasDuration, hasThumb);
-                    ExtractedLink candidate = new ExtractedLink(url, text, ctx, hasDuration, hasThumb, kind);
+                    boolean inNavChrome = item.optBoolean("n", false);
+                    boolean hasDuration = LinkHeuristicScorer.hasDurationHint(text, ctx);
+                    if (LinkHeuristicScorer.shouldExcludeLink(url, text, hasThumb, hasDuration, inNavChrome)) {
+                        continue;
+                    }
+                    String summaryHint = LinkHeuristicScorer.resolveListSummary(altOrTitle, cardDesc, ctx, text);
+                    LinkHeuristicScorer.Classification classified = LinkHeuristicScorer.classifyAndScore(
+                            url, text, ctx, hasDuration, hasThumb, inNavChrome);
+                    ExtractedLink candidate = new ExtractedLink(
+                            url, text, ctx, hasDuration, hasThumb, classified.kind,
+                            inNavChrome, summaryHint, classified.videoFeatureScore);
                     ExtractedLink existing = merged.get(url);
                     if (existing != null) {
                         merged.put(url, existing.mergeWith(candidate));
@@ -526,6 +564,7 @@ public final class WebViewJsLinkExtractor implements PageLinkExtractor {
             return new Result(
                     finalUrl,
                     pageTitle,
+                    pageDescription,
                     promoted,
                     NAME,
                     false,

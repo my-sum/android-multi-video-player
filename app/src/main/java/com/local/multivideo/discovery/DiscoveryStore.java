@@ -604,7 +604,7 @@ public final class DiscoveryStore extends SQLiteOpenHelper {
         values.put("link_kind", ExtractedLink.LinkKind.CATEGORY.name());
         values.put("anchor_text", seed.name);
         values.put("context_text", seed.name);
-        values.put("score", 10.0);
+        values.put("score", 80.0);
         values.put("state", STATE_PENDING);
         values.put("last_visited_at", 0L);
         values.put("updated_at", now);

@@ -46,13 +46,16 @@ public final class InterestMatcher {
         }
     }
 
-    private static final double EXPLICIT_ANCHOR_SCORE = 6.0;
-    private static final double EXPLICIT_CONTEXT_SCORE = 3.5;
-    private static final double EXPLICIT_URL_SCORE = 2.5;
-    private static final double IMPLICIT_MIN_CAP = -4.0;
-    private static final double IMPLICIT_MAX_CAP = 4.5;
-    private static final double FOLLOW_MIN_SCORE = -1.5;
-    private static final double VIDEO_SNIFF_OPEN_THRESHOLD = -1.0;
+    private static final double EXPLICIT_ANCHOR_SCORE = 50.0;
+    private static final double EXPLICIT_CONTEXT_SCORE = 30.0;
+    private static final double EXPLICIT_URL_SCORE = 20.0;
+    private static final double EXPLICIT_PARTIAL_ANCHOR_SCORE = 20.0;
+    private static final double EXPLICIT_PARTIAL_CONTEXT_SCORE = 12.0;
+    private static final double IMPLICIT_WEIGHT_SCALE = 6.0;
+    private static final double IMPLICIT_MIN_CAP = -24.0;
+    private static final double IMPLICIT_MAX_CAP = 27.0;
+    private static final double FOLLOW_MIN_SCORE = -15.0;
+    private static final double VIDEO_SNIFF_OPEN_THRESHOLD = -5.0;
 
     private static final Pattern ASCII_TOKEN_PATTERN = Pattern.compile("[a-z0-9]{2,24}");
     private static final Pattern CJK_RUN_PATTERN = Pattern.compile("[\\u4e00-\\u9fff]{2,}");
@@ -123,30 +126,38 @@ public final class InterestMatcher {
 
         double structuralBonus = 0.0;
         if (link.kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE) {
-            structuralBonus += 0.8;
-            if (link.hasDurationHint) {
-                structuralBonus += 1.2;
-            }
-            if (link.hasThumbnailHint) {
-                structuralBonus += 0.6;
-            }
+            structuralBonus = link.videoFeatureScore != 0
+                    ? link.videoFeatureScore
+                    : LinkHeuristicScorer.scoreVideoFeatures(
+                            link.url, link.anchorText, link.hasDurationHint,
+                            link.hasThumbnailHint, link.inNavChrome);
         } else if (link.kind == ExtractedLink.LinkKind.CATEGORY) {
             if (containsAny(lowerAnchor, GENERIC_HUB_WORDS)) {
-                structuralBonus += 0.5;
+                structuralBonus += 10.0;
             }
+        } else if (link.inNavChrome) {
+            structuralBonus += LinkHeuristicScorer.SCORE_NAV_CHROME_PENALTY;
+        } else if (link.videoFeatureScore != 0) {
+            structuralBonus += link.videoFeatureScore;
         }
 
-        double totalScore = explicit.score + implicit.score + structuralBonus;
+        int noisePenalty = LinkHeuristicScorer.computeNoisePenalty(
+                link.url, link.anchorText, link.contextText, seed.preferKeywords);
+
+        double totalScore = explicit.score + implicit.score + structuralBonus + noisePenalty;
         boolean hasExplicitPrefs = !seed.preferKeywords.isEmpty();
 
+        boolean heavyNoise = noisePenalty <= LinkHeuristicScorer.SCORE_HEAVY_NOISE_PENALTY;
         // Category/navigation links use a relaxed threshold so generic hubs ("热门/最新") remain explorable.
-        boolean shouldFollow = totalScore >= FOLLOW_MIN_SCORE;
+        boolean shouldFollow = !heavyNoise && totalScore >= FOLLOW_MIN_SCORE;
 
         // Preference keywords strongly prioritize matching candidates without starving a site to
         // zero output when list-page thumbnails omit full titles or use different wording.
-        boolean shouldSniffVideo = totalScore >= VIDEO_SNIFF_OPEN_THRESHOLD;
+        boolean shouldSniffVideo = !heavyNoise && totalScore >= VIDEO_SNIFF_OPEN_THRESHOLD;
 
-        String reason = buildReason(explicit, implicit, link.kind, hasExplicitPrefs);
+        String reason = heavyNoise
+                ? "广告/低质降权"
+                : buildReason(explicit, implicit, link.kind, hasExplicitPrefs);
         return new ScoreResult(false, shouldFollow, shouldSniffVideo,
                 explicit.matchedCount > 0, totalScore, reason);
     }
@@ -266,6 +277,7 @@ public final class InterestMatcher {
         double score = 0.0;
         int matchedCount = 0;
         String topKeyword = null;
+        boolean topKeywordIsFull = false;
         RuleMatcher.Candidate anchorOnly = null;
         RuleMatcher.Candidate anchorAndContext = null;
         RuleMatcher.Candidate allFields = null;
@@ -275,14 +287,21 @@ public final class InterestMatcher {
                 continue;
             }
             double kwScore = 0.0;
+            boolean fullHit = false;
             if (!RuleMatcher.containsCompoundSyntax(keyword)) {
-                String lowerKw = keyword.toLowerCase(Locale.ROOT);
+                String lowerKw = keyword.toLowerCase(Locale.ROOT).trim();
                 if (lowerAnchor.contains(lowerKw)) {
                     kwScore = EXPLICIT_ANCHOR_SCORE;
+                    fullHit = true;
                 } else if (lowerContext.contains(lowerKw)) {
                     kwScore = EXPLICIT_CONTEXT_SCORE;
+                    fullHit = true;
                 } else if (lowerUrl.contains(lowerKw)) {
                     kwScore = EXPLICIT_URL_SCORE;
+                    fullHit = true;
+                } else {
+                    // Partial split-keyword match (+20 title / +12 context) for multi-word or long CJK phrases
+                    kwScore = evaluatePartialKeywordMatch(lowerKw, lowerAnchor, lowerContext);
                 }
             } else {
                 if (anchorOnly == null) {
@@ -292,21 +311,50 @@ public final class InterestMatcher {
                 }
                 if (RuleMatcher.matchesSingleRule(keyword, anchorOnly)) {
                     kwScore = EXPLICIT_ANCHOR_SCORE;
+                    fullHit = true;
                 } else if (RuleMatcher.matchesSingleRule(keyword, anchorAndContext)) {
                     kwScore = EXPLICIT_CONTEXT_SCORE;
+                    fullHit = true;
                 } else if (RuleMatcher.matchesSingleRule(keyword, allFields)) {
                     kwScore = EXPLICIT_URL_SCORE;
+                    fullHit = true;
                 }
             }
             if (kwScore > 0.0) {
                 score += kwScore;
                 matchedCount++;
-                if (topKeyword == null) {
+                if (topKeyword == null || (fullHit && !topKeywordIsFull)) {
                     topKeyword = keyword;
+                    topKeywordIsFull = fullHit;
                 }
             }
         }
         return new ExplicitMatch(score, matchedCount, topKeyword);
+    }
+
+    private static double evaluatePartialKeywordMatch(String lowerKw,
+                                                      String lowerAnchor,
+                                                      String lowerContext) {
+        if (lowerKw == null || lowerKw.length() < 4) {
+            return 0.0;
+        }
+        Set<String> tokens = LinkHeuristicScorer.splitPreferenceSubTokens(lowerKw);
+        if (tokens.isEmpty()) {
+            return 0.0;
+        }
+        double best = 0.0;
+        for (String token : tokens) {
+            if (token.length() < 2 || token.equals(lowerKw)) {
+                continue;
+            }
+            if (lowerAnchor.contains(token)) {
+                return EXPLICIT_PARTIAL_ANCHOR_SCORE;
+            }
+            if (best < EXPLICIT_PARTIAL_CONTEXT_SCORE && lowerContext.contains(token)) {
+                best = EXPLICIT_PARTIAL_CONTEXT_SCORE;
+            }
+        }
+        return best;
     }
 
     private static ImplicitMatch evaluateImplicitWeights(String lowerText,
@@ -331,7 +379,7 @@ public final class InterestMatcher {
                 }
             }
         }
-        double capped = Math.max(IMPLICIT_MIN_CAP, Math.min(IMPLICIT_MAX_CAP, sum));
+        double capped = Math.max(IMPLICIT_MIN_CAP, Math.min(IMPLICIT_MAX_CAP, sum * IMPLICIT_WEIGHT_SCALE));
         return new ImplicitMatch(capped, topTerm);
     }
 
@@ -355,10 +403,10 @@ public final class InterestMatcher {
         if (explicit.topKeyword != null) {
             return "命中偏好: " + explicit.topKeyword;
         }
-        if (implicit.topTerm != null && implicit.score > 0.5) {
+        if (implicit.topTerm != null && implicit.score > 3.0) {
             return "隐式偏好: " + implicit.topTerm;
         }
-        if (implicit.topTerm != null && implicit.score < -0.5) {
+        if (implicit.topTerm != null && implicit.score < -3.0) {
             return "历史不感兴趣: " + implicit.topTerm;
         }
         if (!hasExplicitPrefs && kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE) {

@@ -42,15 +42,329 @@ final class PlaybackTools {
         Toast.makeText(context, enable ? R.string.swipe_help : R.string.swipe_off, Toast.LENGTH_LONG).show();
     }
 
+    private static final String PREF_CUE_STEP_MS = "cue_step_ms";
+
     PlaybackTools(Context context, List<VideoPane> panes) {
         this.context = context;
         this.panes = panes;
+        long savedStep = context.getSharedPreferences("display", 0)
+                .getLong(PREF_CUE_STEP_MS, SyncCueAlignment.defaultStepMs());
+        this.stepMs = savedStep > 0 ? savedStep : SyncCueAlignment.defaultStepMs();
     }
 
     private final Map<VideoPane, Long> group = new LinkedHashMap<>();
     private VideoPane master;
     private long lastCorrection;
     private final Map<VideoPane, PlaybackRange> loops = new LinkedHashMap<>();
+    private final Map<VideoPane, Long> cues = new LinkedHashMap<>();
+    private boolean groupManagedByCues;
+    private long stepMs;
+    private long lastStepMasterTargetMs = -1L;
+    private long lastStepElapsedMs;
+    private Runnable stateListener;
+
+    void setStateListener(Runnable listener) {
+        this.stateListener = listener;
+    }
+
+    private void notifyStateChanged() {
+        if (stateListener != null) {
+            stateListener.run();
+        }
+    }
+
+    boolean hasCue(VideoPane pane) {
+        return cues.containsKey(pane);
+    }
+
+    Long cueMs(VideoPane pane) {
+        return cues.get(pane);
+    }
+
+    int cueCount() {
+        return cues.size();
+    }
+
+    long stepMs() {
+        return stepMs;
+    }
+
+    void setStepMs(long ms) {
+        if (ms <= 0) return;
+        stepMs = ms;
+        context.getSharedPreferences("display", 0).edit().putLong(PREF_CUE_STEP_MS, ms).apply();
+        notifyStateChanged();
+    }
+
+    void chooseStepGear() {
+        long[] presets = SyncCueAlignment.STEP_PRESETS_MS;
+        String[] labels = new String[presets.length];
+        int current = SyncCueAlignment.DEFAULT_STEP_INDEX;
+        for (int i = 0; i < presets.length; i++) {
+            labels[i] = SyncCueAlignment.formatStepLabel(presets[i]);
+            if (presets[i] == stepMs) {
+                current = i;
+            }
+        }
+        new AlertDialog.Builder(context)
+                .setTitle(R.string.cue_step_gear_title)
+                .setSingleChoiceItems(labels, current, (dialog, index) -> {
+                    setStepMs(presets[index]);
+                    dialog.dismiss();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    void toggleCue(VideoPane pane) {
+        if (pane == null) return;
+        if (hasCue(pane)) {
+            clearCue(pane);
+        } else {
+            markCue(pane);
+        }
+    }
+
+    boolean areAllLinkableMarked() {
+        int linkable = 0;
+        for (VideoPane pane : panes) {
+            if (pane.canLink()) {
+                linkable++;
+                if (!cues.containsKey(pane)) {
+                    return false;
+                }
+            }
+        }
+        return linkable > 0;
+    }
+
+    void toggleAllCues() {
+        if (areAllLinkableMarked()) {
+            clearAllCues();
+        } else {
+            markAllCues();
+        }
+    }
+
+    void markCue(VideoPane pane) {
+        if (pane == null || !panes.contains(pane) || !pane.canLink()) {
+            Toast.makeText(context, R.string.cue_unavailable, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long pos = Math.max(0L, pane.positionMs());
+        cues.put(pane, pos);
+        lastStepMasterTargetMs = -1L;
+        syncGroupFromCues();
+        pane.updateCueState();
+        notifyStateChanged();
+        Toast.makeText(context,
+                context.getString(R.string.cue_marked_toast, panes.indexOf(pane) + 1, formatCueTime(pos)),
+                Toast.LENGTH_SHORT).show();
+    }
+
+    void markAllCues() {
+        int marked = 0;
+        for (VideoPane pane : panes) {
+            if (pane.canLink()) {
+                cues.put(pane, Math.max(0L, pane.positionMs()));
+                pane.updateCueState();
+                marked++;
+            }
+        }
+        if (marked == 0) {
+            Toast.makeText(context, R.string.cue_unavailable, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        lastStepMasterTargetMs = -1L;
+        syncGroupFromCues();
+        notifyStateChanged();
+        Toast.makeText(context, context.getString(R.string.cue_marked_all_toast, marked),
+                Toast.LENGTH_SHORT).show();
+    }
+
+    void clearCue(VideoPane pane) {
+        if (pane == null || cues.remove(pane) == null) {
+            return;
+        }
+        lastStepMasterTargetMs = -1L;
+        syncGroupFromCues();
+        pane.updateCueState();
+        notifyStateChanged();
+        int index = panes.indexOf(pane);
+        if (index >= 0) {
+            Toast.makeText(context, context.getString(R.string.cue_cleared_one_toast, index + 1),
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    void clearAllCues() {
+        if (cues.isEmpty()) {
+            return;
+        }
+        cues.clear();
+        lastStepMasterTargetMs = -1L;
+        if (groupManagedByCues) {
+            group.clear();
+            master = null;
+            groupManagedByCues = false;
+        }
+        for (VideoPane p : panes) {
+            p.updateCueState();
+        }
+        notifyStateChanged();
+        Toast.makeText(context, R.string.cue_cleared_all_toast, Toast.LENGTH_SHORT).show();
+    }
+
+    void jumpToCues() {
+        if (cues.isEmpty()) {
+            return;
+        }
+        lastStepMasterTargetMs = -1L;
+        syncGroupFromCues();
+        for (Map.Entry<VideoPane, Long> entry : cues.entrySet()) {
+            VideoPane p = entry.getKey();
+            if (panes.contains(p) && p.canLink()) {
+                p.seekToMs(entry.getValue());
+            }
+        }
+        notifyStateChanged();
+    }
+
+    void stepBackAllCues() {
+        if (cues.isEmpty()) {
+            return;
+        }
+        Map<VideoPane, SyncCueAlignment.Track> validTracks = new LinkedHashMap<>();
+        for (Map.Entry<VideoPane, Long> entry : cues.entrySet()) {
+            VideoPane p = entry.getKey();
+            if (panes.contains(p) && p.canLink()) {
+                validTracks.put(p, new SyncCueAlignment.Track(entry.getValue(), p.durationMs()));
+            }
+        }
+        if (validTracks.isEmpty()) {
+            Toast.makeText(context, R.string.cue_unavailable, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (validTracks.size() >= 2) {
+            syncGroupFromCues();
+        }
+        VideoPane leader = (master != null && validTracks.containsKey(master))
+                ? master
+                : validTracks.keySet().iterator().next();
+        long leaderCue = validTracks.get(leader).cueMs();
+        long earliest = SyncCueAlignment.earliestMasterMs(leaderCue, validTracks.values());
+        long now = android.os.SystemClock.elapsedRealtime();
+
+        long baseMasterMs;
+        if (lastStepMasterTargetMs >= 0L && (!leader.advancing() || now - lastStepElapsedMs < 600L)) {
+            baseMasterMs = lastStepMasterTargetMs;
+        } else if (validTracks.size() >= 2 && !areTracksAligned(leader, leaderCue, validTracks)) {
+            // First step after marking out-of-sync panes snaps everyone relative to their marked cues.
+            baseMasterMs = leaderCue;
+        } else {
+            baseMasterMs = Math.max(0L, leader.positionMs());
+        }
+
+        SyncCueAlignment.StepResult step = SyncCueAlignment.stepBack(baseMasterMs, earliest, stepMs);
+        long targetMaster = step.masterTargetMs();
+        for (Map.Entry<VideoPane, SyncCueAlignment.Track> entry : validTracks.entrySet()) {
+            VideoPane p = entry.getKey();
+            long offset = entry.getValue().cueMs() - leaderCue;
+            p.seekToMs(targetMaster + offset);
+        }
+        lastStepMasterTargetMs = targetMaster;
+        lastStepElapsedMs = now;
+        notifyStateChanged();
+        if (step.hitLimit()) {
+            Toast.makeText(context, R.string.cue_step_limit_toast, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static boolean areTracksAligned(VideoPane leader, long leaderCue,
+                                            Map<VideoPane, SyncCueAlignment.Track> tracks) {
+        long leaderPos = Math.max(0L, leader.positionMs());
+        for (Map.Entry<VideoPane, SyncCueAlignment.Track> entry : tracks.entrySet()) {
+            VideoPane p = entry.getKey();
+            if (p == leader) continue;
+            long expected = leaderPos + (entry.getValue().cueMs() - leaderCue);
+            if (Math.abs(p.positionMs() - expected) > 500L) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void syncGroupFromCues() {
+        Map<VideoPane, SyncCueAlignment.Track> valid = new LinkedHashMap<>();
+        for (Map.Entry<VideoPane, Long> entry : cues.entrySet()) {
+            VideoPane p = entry.getKey();
+            if (panes.contains(p) && p.canLink()) {
+                valid.put(p, new SyncCueAlignment.Track(entry.getValue(), p.durationMs()));
+            }
+        }
+        if (valid.size() < 2) {
+            if (groupManagedByCues) {
+                group.clear();
+                master = null;
+                groupManagedByCues = false;
+            }
+            return;
+        }
+        VideoPane leader = (master != null && valid.containsKey(master))
+                ? master
+                : valid.keySet().iterator().next();
+        Map<VideoPane, Long> offsets = SyncCueAlignment.buildOffsets(leader, valid);
+        if (!sharedRange(leader, offsets).playable()) {
+            return;
+        }
+        group.clear();
+        offsets.keySet().forEach(loops::remove);
+        group.putAll(offsets);
+        master = leader;
+        groupManagedByCues = true;
+        for (VideoPane p : offsets.keySet()) {
+            p.setSpeed(leader.speed());
+        }
+    }
+
+    Long remainingToCueMs() {
+        if (cues.isEmpty()) {
+            return null;
+        }
+        VideoPane leader = (master != null && cues.containsKey(master) && panes.contains(master))
+                ? master
+                : null;
+        if (leader == null) {
+            for (VideoPane p : cues.keySet()) {
+                if (panes.contains(p)) {
+                    leader = p;
+                    break;
+                }
+            }
+        }
+        if (leader == null) {
+            return null;
+        }
+        long leaderCue = cues.get(leader);
+        long now = android.os.SystemClock.elapsedRealtime();
+        long current = (lastStepMasterTargetMs >= 0L && (!leader.advancing() || now - lastStepElapsedMs < 600L))
+                ? lastStepMasterTargetMs
+                : Math.max(0L, leader.positionMs());
+        return leaderCue - current;
+    }
+
+    static String formatCueTime(long ms) {
+        long clamped = Math.max(0L, ms);
+        long tenths = (clamped % 1000L) / 100L;
+        long totalSec = clamped / 1000L;
+        long hours = totalSec / 3600L;
+        long mins = (totalSec / 60L) % 60L;
+        long secs = totalSec % 60L;
+        if (hours > 0) {
+            return String.format(java.util.Locale.US, "%d:%02d:%02d.%d", hours, mins, secs, tenths);
+        }
+        return String.format(java.util.Locale.US, "%02d:%02d.%d", mins, secs, tenths);
+    }
 
     boolean hasGroup() {
         return master != null;
@@ -144,8 +458,13 @@ final class PlaybackTools {
 
     void onReplacing(VideoPane pane) {
         loops.remove(pane);
+        cues.remove(pane);
+        lastStepMasterTargetMs = -1L;
         unlink(pane);
+        syncGroupFromCues();
         pane.setSpeed(1f);
+        pane.updateCueState();
+        notifyStateChanged();
     }
 
     private void unlink(VideoPane pane) {
@@ -153,6 +472,7 @@ final class PlaybackTools {
         if (master == pane || group.size() < 2) {
             group.clear();
             master = null;
+            groupManagedByCues = false;
         }
     }
 
@@ -165,6 +485,7 @@ final class PlaybackTools {
     }
 
     void seek(VideoPane pane, long target) {
+        lastStepMasterTargetMs = -1L;
         long base = target - group.getOrDefault(pane, 0L);
         if (group.containsKey(pane)) {
             PlaybackRange range = sharedRange(master, group);
@@ -176,6 +497,7 @@ final class PlaybackTools {
     }
 
     void play(VideoPane pane, boolean playing) {
+        lastStepMasterTargetMs = -1L;
         if (playing && group.containsKey(pane)) {
             PlaybackRange range = sharedRange(master, group);
             if (range.playable()) seek(master, master.hasEnded() ? range.start() : range.resume(master.positionMs()));
@@ -286,6 +608,7 @@ final class PlaybackTools {
                     selected.keySet().forEach(loops::remove);
                     group.putAll(selected);
                     master = leader;
+                    groupManagedByCues = false;
                     for (VideoPane p : selected.keySet()) p.setSpeed(leader.speed());
                     boolean playing = leader.isPlayRequested();
                     if (!playing) seek(leader, leader.positionMs());
@@ -318,8 +641,14 @@ final class PlaybackTools {
 
     void onPanesChanged() {
         loops.keySet().retainAll(panes);
+        boolean cuesChanged = cues.keySet().retainAll(panes);
         for (VideoPane member : List.copyOf(group.keySet())) {
             if (!panes.contains(member)) unlink(member);
+        }
+        if (cuesChanged) {
+            lastStepMasterTargetMs = -1L;
+            syncGroupFromCues();
+            notifyStateChanged();
         }
         if (solo != null && !panes.contains(solo)) {
             clearSolo();
@@ -541,21 +870,34 @@ final class PlaybackTools {
         String transformLabel = summary.isEmpty()
                 ? context.getString(R.string.pt_transform)
                 : context.getString(R.string.pt_transform_summary, summary);
+        Long savedCue = cues.get(pane);
+        String cueLabel = savedCue == null
+                ? context.getString(R.string.cue_mark_action)
+                : context.getString(R.string.cue_update_action, formatCueTime(savedCue));
+        List<String> items = new ArrayList<>();
+        items.add(cueLabel);
+        if (savedCue != null) {
+            items.add(context.getString(R.string.cue_clear_one));
+        }
+        items.add(action);
+        items.add(transformLabel);
+        items.add(context.getString(swipeEnabled() ? R.string.disable_swipe : R.string.enable_swipe));
+        items.add(context.getString(R.string.play_speed) + " · " + pane.speed() + "×");
+        items.add(context.getString(group.containsKey(pane) ? R.string.sync_edit : R.string.sync_link));
+        items.add(context.getString(loops.containsKey(pane) ? R.string.loop_active : R.string.loop_ab));
+        items.add(context.getString(R.string.related_videos));
+        final int offset = savedCue != null ? 2 : 1;
         new AlertDialog.Builder(context)
                 .setTitle(name(pane))
-                .setItems(new String[]{action,
-                        transformLabel,
-                        context.getString(swipeEnabled() ? R.string.disable_swipe : R.string.enable_swipe),
-                        context.getString(R.string.play_speed) + " · " + pane.speed() + "×",
-                        context.getString(group.containsKey(pane) ? R.string.sync_edit : R.string.sync_link),
-                        context.getString(loops.containsKey(pane) ? R.string.loop_active : R.string.loop_ab),
-                        context.getString(R.string.related_videos)}, (d, i) -> {
-                    if (i == 0) toggleSolo(pane);
-                    else if (i == 1) showTransformDialog(pane);
-                    else if (i == 2) toggleSwipe();
-                    else if (i == 3) chooseSpeed(pane);
-                    else if (i == 4) configureGroup(pane);
-                    else if (i == 5) editLoop(pane);
+                .setItems(items.toArray(new String[0]), (d, i) -> {
+                    if (i == 0) markCue(pane);
+                    else if (savedCue != null && i == 1) clearCue(pane);
+                    else if (i == offset) toggleSolo(pane);
+                    else if (i == offset + 1) showTransformDialog(pane);
+                    else if (i == offset + 2) toggleSwipe();
+                    else if (i == offset + 3) chooseSpeed(pane);
+                    else if (i == offset + 4) configureGroup(pane);
+                    else if (i == offset + 5) editLoop(pane);
                     else com.local.multivideo.discovery.DiscoverySuggestions.show(context, pane.getSource());
                 })
                 .setNegativeButton(R.string.cancel, null)

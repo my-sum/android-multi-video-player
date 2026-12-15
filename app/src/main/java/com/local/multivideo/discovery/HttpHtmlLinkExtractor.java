@@ -81,8 +81,6 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     private static final Pattern THUMB_HINT_PATTERN = Pattern.compile(
             "<img\\b|\\bdata-(?:src|original|lazy|poster|bg|thumb)\\s*=|background-image\\s*:",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern DURATION_HINT_PATTERN = Pattern.compile(
-            "(?<!\\d)(?:\\d{1,2}:)?\\d{1,2}:\\d{2}(?!\\d)");
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("<[^>]+>");
     private static final Pattern WHITESPACE_PATTERN = Pattern.compile("\\s+");
     private static final Pattern CHARSET_PATTERN = Pattern.compile(
@@ -94,41 +92,6 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     private static final Pattern ANTI_BOT_PATTERN = Pattern.compile(
             "cf-browser-verification|_cf_chl_opt|challenge-platform|just a moment|attention required!|enable javascript and cookies|checking your browser|ddos-guard|access denied",
             Pattern.CASE_INSENSITIVE);
-
-    private static final String[] IGNORED_PATH_KEYWORDS = {
-            "/login", "/signin", "/sign-in", "/logout", "/register", "/signup", "/sign-up",
-            "/account", "/settings", "/privacy", "/terms", "/about", "/contact", "/help",
-            "/feedback", "/download", "/app", "/cart", "/checkout", "/comment", "/report"
-    };
-
-    private static final String[] IGNORED_EXTENSIONS = {
-            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif",
-            ".css", ".js", ".mjs", ".json", ".xml", ".rss", ".atom", ".pdf", ".zip",
-            ".rar", ".7z", ".apk", ".exe", ".dmg", ".woff", ".woff2", ".ttf", ".eot",
-            ".mp3", ".aac", ".wav", ".ogg", ".flac"
-    };
-
-    private static final String[] VIDEO_PATH_HINTS = {
-            "/video/", "/video-", "/videos/", "/watch", "/play/", "/play-", "/play?",
-            "/vod/", "/vod-", "/vodplay/", "/voddetail/", "/v/", "/v-", "/av", "/bv",
-            "/movie/", "/movies/", "/episode/", "/ep/", "/media/", "/detail/", "/detail-",
-            "/view/", "/view-", "/clip/", "/shorts/", "/reel/", "/reels/", "/film/",
-            "/anime/", "/drama/", "/tv/", "/show/"
-    };
-
-    private static final String[] CATEGORY_PATH_HINTS = {
-            "/category", "/categories", "/cat/", "/tag/", "/tags/", "/channel", "/channels",
-            "/list", "/type/", "/types/", "/sort/", "/topic", "/topics", "/column",
-            "/search", "/hot", "/new", "/latest", "/popular", "/trending", "/recommend",
-            "/rank", "/ranking", "/top", "/explore", "/discover", "/page/"
-    };
-
-    private static final String[] CATEGORY_TEXT_HINTS = {
-            "分类", "频道", "分区", "标签", "合集", "专题", "热门", "最新", "推荐", "排行",
-            "全部", "更多", "下一页", "下页", "上一页", "首页", "精选",
-            "category", "categories", "channel", "tag", "trending", "popular",
-            "latest", "recent", "next", "more", "all", "explore"
-    };
 
     @Override
     public String name() {
@@ -172,6 +135,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         }
 
         String pageTitle = extractTitle(rawHtml);
+        String pageDescription = LinkHeuristicScorer.extractMetaDescriptionFromHtml(rawHtml);
         String baseUrl = resolveBaseUrl(pageUrl, rawHtml);
         String pageHost = hostOf(baseUrl);
 
@@ -183,7 +147,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
         String cleanHtml = STRIP_NOISE_BLOCKS.matcher(rawHtml).replaceAll(" ");
         Map<String, ExtractedLink> mergedByUrl = new LinkedHashMap<>();
 
-        // 1. Standard <a> anchors with surrounding-card thumbnail & duration awareness
+        // 1. Standard <a> anchors with surrounding-card thumbnail, duration, nav & waterfall summary
         Matcher matcher = ANCHOR_PATTERN.matcher(cleanHtml);
         while (matcher.find()) {
             String attrs = matcher.group(1);
@@ -200,30 +164,43 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
                 continue;
             }
 
+            String titleAttr = cleanText(extractAttr(TITLE_ATTR_PATTERN, attrs));
+            String imgAlt = cleanText(extractAttr(IMG_ALT_PATTERN, innerHtml));
+            String altOrTitle = !imgAlt.isBlank() ? imgAlt : titleAttr;
+
             String anchorText = cleanText(innerHtml);
             if (anchorText.isBlank()) {
-                anchorText = cleanText(extractAttr(TITLE_ATTR_PATTERN, attrs));
+                anchorText = titleAttr;
             }
             if (anchorText.isBlank()) {
-                anchorText = cleanText(extractAttr(IMG_ALT_PATTERN, innerHtml));
+                anchorText = imgAlt;
             }
+
+            boolean inNavChrome = isInsideNavChrome(cleanHtml, matcher.start());
 
             int start = Math.max(0, matcher.start() - CONTEXT_WINDOW_CHARS);
             int end = Math.min(cleanHtml.length(), matcher.end() + CONTEXT_WINDOW_CHARS);
             String rawContextSlice = cleanHtml.substring(start, end);
-            String contextText = cleanText(rawContextSlice);
+            String contextText = inNavChrome ? anchorText : cleanText(rawContextSlice);
             if (contextText.length() > 240) {
                 contextText = contextText.substring(0, 240).trim();
             }
 
             boolean hasThumb = THUMB_HINT_PATTERN.matcher(innerHtml).find()
-                    || THUMB_HINT_PATTERN.matcher(rawContextSlice).find();
-            boolean hasDuration = DURATION_HINT_PATTERN.matcher(anchorText).find()
-                    || DURATION_HINT_PATTERN.matcher(contextText).find();
-            ExtractedLink.LinkKind kind = classifyLink(resolved, anchorText, hasDuration, hasThumb);
+                    || (!inNavChrome && THUMB_HINT_PATTERN.matcher(rawContextSlice).find());
+            boolean hasDuration = LinkHeuristicScorer.hasDurationHint(anchorText, inNavChrome ? "" : contextText);
+
+            if (LinkHeuristicScorer.shouldExcludeLink(resolved, anchorText, hasThumb, hasDuration, inNavChrome)) {
+                continue;
+            }
+
+            String summaryHint = LinkHeuristicScorer.resolveListSummary(altOrTitle, "", contextText, anchorText);
+            LinkHeuristicScorer.Classification classified = LinkHeuristicScorer.classifyAndScore(
+                    resolved, anchorText, contextText, hasDuration, hasThumb, inNavChrome);
 
             addOrMerge(mergedByUrl, new ExtractedLink(
-                    resolved, anchorText, contextText, hasDuration, hasThumb, kind));
+                    resolved, anchorText, contextText, hasDuration, hasThumb, classified.kind,
+                    inNavChrome, summaryHint, classified.videoFeatureScore));
         }
 
         // 2. Non-<a> interactive elements (data-href / data-url / onclick)
@@ -243,7 +220,7 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
                 || (links.size() < 4 && !hasDirectVideoSignal && SPA_SHELL_PATTERN.matcher(rawHtml).find())
                 || (links.size() < 2 && !hasDirectVideoSignal && rawHtml.length() > 800);
 
-        return new Result(pageUrl, pageTitle, links, NAME, jsRenderedLikely,
+        return new Result(pageUrl, pageTitle, pageDescription, links, NAME, jsRenderedLikely,
                 httpStatus, antiBot, hasDirectVideoSignal, directVideoUrls);
     }
 
@@ -268,11 +245,18 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
                 contextText = contextText.substring(0, 200).trim();
             }
             boolean hasThumb = THUMB_HINT_PATTERN.matcher(slice).find();
-            boolean hasDuration = DURATION_HINT_PATTERN.matcher(contextText).find();
-            ExtractedLink.LinkKind kind = classifyLink(resolved, contextText, hasDuration, hasThumb);
+            boolean hasDuration = LinkHeuristicScorer.hasDurationHint(contextText, "");
+            boolean inNavChrome = isInsideNavChrome(cleanHtml, m.start());
+            String anchorText = contextText.length() <= 80 ? contextText : contextText.substring(0, 80);
+            if (LinkHeuristicScorer.shouldExcludeLink(resolved, anchorText, hasThumb, hasDuration, inNavChrome)) {
+                continue;
+            }
+            String summaryHint = LinkHeuristicScorer.resolveListSummary("", "", contextText, anchorText);
+            LinkHeuristicScorer.Classification classified = LinkHeuristicScorer.classifyAndScore(
+                    resolved, anchorText, contextText, hasDuration, hasThumb, inNavChrome);
             addOrMerge(mergedByUrl, new ExtractedLink(
-                    resolved, contextText.length() <= 80 ? contextText : contextText.substring(0, 80),
-                    contextText, hasDuration, hasThumb, kind));
+                    resolved, anchorText, contextText, hasDuration, hasThumb, classified.kind,
+                    inNavChrome, summaryHint, classified.videoFeatureScore));
         }
     }
 
@@ -295,8 +279,10 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
             if (!isSameSiteHost(pageHost, hostOf(resolved)) || shouldSkipCandidateUrl(resolved)) {
                 continue;
             }
-            ExtractedLink.LinkKind kind = classifyLink(resolved, "", false, false);
-            if (addOrMerge(mergedByUrl, new ExtractedLink(resolved, "", "", false, false, kind))) {
+            LinkHeuristicScorer.Classification classified = LinkHeuristicScorer.classifyAndScore(
+                    resolved, "", "", false, false, false);
+            if (addOrMerge(mergedByUrl, new ExtractedLink(
+                    resolved, "", "", false, false, classified.kind, false, "", classified.videoFeatureScore))) {
                 added++;
             }
         }
@@ -631,61 +617,37 @@ public final class HttpHtmlLinkExtractor implements PageLinkExtractor {
     }
 
     static boolean shouldSkipCandidateUrl(String url) {
-        String lower = url.toLowerCase(Locale.ROOT);
-        int queryIdx = lower.indexOf('?');
-        String pathPart = queryIdx >= 0 ? lower.substring(0, queryIdx) : lower;
-        for (String ext : IGNORED_EXTENSIONS) {
-            if (pathPart.endsWith(ext)) {
-                return true;
-            }
-        }
-        for (String ignored : IGNORED_PATH_KEYWORDS) {
-            if (pathPart.contains(ignored)) {
-                return true;
-            }
-        }
-        return false;
+        return LinkHeuristicScorer.shouldExcludeUrl(url);
     }
 
     static ExtractedLink.LinkKind classifyLink(String url, String anchorText,
                                                boolean hasDuration, boolean hasThumb) {
-        String lowerUrl = url.toLowerCase(Locale.ROOT);
-        if (HttpPageVideoExtractor.looksLikeMediaUrl(url)) {
-            return ExtractedLink.LinkKind.VIDEO_CANDIDATE;
-        }
-        for (String hint : VIDEO_PATH_HINTS) {
-            if (lowerUrl.contains(hint)) {
-                return ExtractedLink.LinkKind.VIDEO_CANDIDATE;
-            }
-        }
-        if (hasDuration && hasThumb) {
-            return ExtractedLink.LinkKind.VIDEO_CANDIDATE;
-        }
+        return LinkHeuristicScorer.classifyAndScore(url, anchorText, "", hasDuration, hasThumb, false).kind;
+    }
 
-        for (String hint : CATEGORY_PATH_HINTS) {
-            if (lowerUrl.contains(hint)) {
-                return ExtractedLink.LinkKind.CATEGORY;
-            }
-        }
-        if (lowerUrl.contains("page=") || lowerUrl.contains("p=") || lowerUrl.contains("cat=")
-                || lowerUrl.contains("cid=") || lowerUrl.contains("tag=")) {
-            return ExtractedLink.LinkKind.CATEGORY;
-        }
+    private static boolean isInsideNavChrome(String html, int anchorIndex) {
+        int lookbackStart = Math.max(0, anchorIndex - 1200);
+        String before = html.substring(lookbackStart, anchorIndex).toLowerCase(Locale.ROOT);
+        return hasUnclosedTag(before, "nav")
+                || hasUnclosedTag(before, "header")
+                || hasUnclosedTag(before, "footer")
+                || hasUnclosedTag(before, "aside");
+    }
 
-        String lowerText = anchorText == null ? "" : anchorText.toLowerCase(Locale.ROOT).trim();
-        // Only treat short, non-thumbnail text links as category/navigation entries so video cards
-        // whose titles include words like "精选"/"合集"/"热门"/"最新" are never misclassified as categories.
-        if (!hasThumb && !lowerText.isEmpty() && lowerText.length() <= 10) {
-            for (String hint : CATEGORY_TEXT_HINTS) {
-                if (lowerText.equals(hint) || (lowerText.length() <= 6 && lowerText.contains(hint))) {
-                    return ExtractedLink.LinkKind.CATEGORY;
-                }
+    private static boolean hasUnclosedTag(String lowerSlice, String tag) {
+        int lastOpen = lowerSlice.lastIndexOf("<" + tag);
+        if (lastOpen < 0) {
+            return false;
+        }
+        int afterOpen = lastOpen + tag.length() + 1;
+        if (afterOpen < lowerSlice.length()) {
+            char next = lowerSlice.charAt(afterOpen);
+            if (next != ' ' && next != '>' && next != '\t' && next != '\n' && next != '\r') {
+                return false;
             }
         }
-        if (hasDuration) {
-            return ExtractedLink.LinkKind.VIDEO_CANDIDATE;
-        }
-        return ExtractedLink.LinkKind.UNKNOWN;
+        int lastClose = lowerSlice.lastIndexOf("</" + tag);
+        return lastClose < lastOpen;
     }
 
     private static String cleanText(String htmlOrText) {

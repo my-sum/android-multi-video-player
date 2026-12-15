@@ -449,4 +449,27 @@
     <string name="preview_add_queue">+ 待播</string>
     <string name="preview_open_web">原网页</string>
     <string name="preview_dismiss">忽略</string>
+    <string name="cue_mark_desc">标记 %1$s 的播放帧</string>
+    <string name="cue_mark_action">标记当前位置为播放帧</string>
+    <string name="cue_update_action">更新播放帧标记 · %1$s</string>
+    <string name="cue_clear_one">清除本路播放帧标记</string>
+    <string name="cue_marked_toast">已标记窗格 %1$d 播放帧：%2$s</string>
+    <string name="cue_cleared_one_toast">已清除窗格 %1$d 的播放帧标记</string>
+    <string name="cue_cleared_all_toast">已清除全部播放帧标记</string>
+    <string name="cue_unavailable">请先加载可拖动进度的点播视频</string>
+    <string name="cue_step_back">同时后退</string>
+    <string name="cue_step_back_btn">后退 %1$s</string>
+    <string name="cue_step_gear_title">选择同时后退挡位</string>
+    <string name="cue_step_limit_toast">已退到最早对齐点（受最短前置时长限制）</string>
+    <string name="cue_bar_waiting">%1$d路 · 距%2$s</string>
+    <string name="cue_bar_at_cue">%1$d路 · 已对齐</string>
+    <string name="cue_bar_passed">%1$d路 · 过%2$s</string>
+    <string name="cue_jump_to_mark">回到标记点</string>
+    <string name="cue_clear_all">清除全部标记</string>
+    <string name="cue_align_mode">播放帧对齐 · 同时后退</string>
+    <string name="cue_mark_all">全部标记</string>
+    <string name="cue_unmark_all">取消标记</string>
+    <string name="cue_collapse_bar">收起对齐条</string>
+    <string name="cue_bar_empty">未标记</string>
+    <string name="cue_marked_all_toast">已将 %1$d 路当前位置设为播放帧</string>
 </resources>

@@ -100,6 +100,9 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 pane.updateProgress();
             }
             playbackTools.tick();
+            if (playbackTools.cueCount() > 0) {
+                updateCueBarStatus();
+            }
             if (android.os.SystemClock.elapsedRealtime() >= nextCheckpoint) {
                 nextCheckpoint = android.os.SystemClock.elapsedRealtime() + 5000;
                 panes.forEach(history::record);
@@ -137,6 +140,14 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
     private Button emptyCapacity;
     private TextView emptyDescription;
     private final LinearLayout floatingToolbar;
+    private final LinearLayout cueBar;
+    private ImageButton cueModeButton;
+    private android.graphics.drawable.Drawable normalCueModeBg;
+    private TextView cueStatusView;
+    private Button cueMarkAllButton;
+    private Button cueGearButton;
+    private Button cueStepBackButton;
+    private boolean cueBarOpen;
     private Button add;
     private ImageButton playlistButton;
     private ImageButton displayButton;
@@ -210,6 +221,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         categoryArchiveStore = CategoryArchiveStore.get(context);
         linkRefresher = VideoLinkRefresher.getShared(context);
         playbackTools = new PlaybackTools(context, panes);
+        playbackTools.setStateListener(this::updateCueBar);
         history = new WatchHistory(context);
         library = new CanvasLibrary(context, panes, this::openSavedCanvas);
         BackgroundDiscoveryService.addStatusListener(discoveryStatusListener);
@@ -266,6 +278,11 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         FrameLayout.LayoutParams toolbarLayout = new FrameLayout.LayoutParams(
                 WRAP, toolbarHeight, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         addView(floatingToolbar, toolbarLayout);
+
+        cueBar = buildCueBar();
+        FrameLayout.LayoutParams cueBarLayout = new FrameLayout.LayoutParams(
+                WRAP, dp(context, compact ? 36 : 38), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        addView(cueBar, cueBarLayout);
 
         revealPill = buildRevealPill();
         addView(revealPill, new FrameLayout.LayoutParams(revealPillSize, revealPillSize));
@@ -441,6 +458,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
             lp.topMargin = topMargin;
             floatingToolbar.setLayoutParams(lp);
         }
+        updateCueBarPosition();
         if (!revealPillDragged && stageWidth > 0 && stageHeight > 0) {
             positionRevealPillDefault();
         }
@@ -722,6 +740,13 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         pauseAll.setOnClickListener(view -> setAllPlaying(false));
         bar.addView(pauseAll, new LinearLayout.LayoutParams(btnSize, btnSize));
 
+        cueModeButton = iconButton(context, Symbol.CUE, FOREGROUND);
+        normalCueModeBg = cueModeButton.getBackground();
+        cueModeButton.setContentDescription(context.getString(R.string.cue_align_mode));
+        cueModeButton.setTooltipText(context.getString(R.string.cue_align_mode));
+        cueModeButton.setOnClickListener(view -> toggleCueBar());
+        bar.addView(cueModeButton, new LinearLayout.LayoutParams(btnSize, btnSize));
+
         playlistButton = iconButton(context, Symbol.PLAYLIST, FOREGROUND);
         playlistButton.setContentDescription(context.getString(R.string.playlist));
         playlistButton.setTooltipText(context.getString(R.string.playlist));
@@ -747,6 +772,135 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         bar.addView(hideBar, new LinearLayout.LayoutParams(btnSize, btnSize));
 
         return bar;
+    }
+
+    private LinearLayout buildCueBar() {
+        LinearLayout bar = row(context);
+        bar.setBackground(shape(context, PANEL_TRANSLUCENT, 20, BORDER));
+        bar.setElevation(dp(context, 7));
+        bar.setPadding(dp(context, 8), dp(context, 3), dp(context, 4), dp(context, 3));
+        bar.setVisibility(View.GONE);
+
+        int ctrlH = dp(context, compact ? 28 : 30);
+
+        cueStatusView = text(context, 12, FOREGROUND);
+        cueStatusView.setSingleLine();
+        cueStatusView.setPadding(dp(context, 4), 0, dp(context, 6), 0);
+        cueStatusView.setTooltipText(context.getString(R.string.cue_jump_to_mark));
+        cueStatusView.setOnClickListener(v -> {
+            if (playbackTools.cueCount() > 0) {
+                playbackTools.jumpToCues();
+            }
+        });
+        bar.addView(cueStatusView, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+        cueMarkAllButton = button(context, R.string.cue_mark_all, false);
+        cueMarkAllButton.setTextSize(12);
+        cueMarkAllButton.setPadding(dp(context, 8), 0, dp(context, 8), 0);
+        cueMarkAllButton.setOnClickListener(v -> playbackTools.toggleAllCues());
+        LinearLayout.LayoutParams markAllLp = new LinearLayout.LayoutParams(WRAP, ctrlH);
+        markAllLp.setMarginEnd(dp(context, 4));
+        bar.addView(cueMarkAllButton, markAllLp);
+
+        cueGearButton = button(context, R.string.cue_step_back, false);
+        cueGearButton.setTextSize(12);
+        cueGearButton.setPadding(dp(context, 8), 0, dp(context, 8), 0);
+        cueGearButton.setOnClickListener(v -> playbackTools.chooseStepGear());
+        LinearLayout.LayoutParams gearLp = new LinearLayout.LayoutParams(WRAP, ctrlH);
+        gearLp.setMarginEnd(dp(context, 4));
+        bar.addView(cueGearButton, gearLp);
+
+        cueStepBackButton = button(context, R.string.cue_step_back, true);
+        cueStepBackButton.setTextSize(12);
+        cueStepBackButton.setPadding(dp(context, 10), 0, dp(context, 10), 0);
+        cueStepBackButton.setOnClickListener(v -> playbackTools.stepBackAllCues());
+        LinearLayout.LayoutParams stepLp = new LinearLayout.LayoutParams(WRAP, ctrlH);
+        stepLp.setMarginEnd(dp(context, 2));
+        bar.addView(cueStepBackButton, stepLp);
+
+        ImageButton collapseBtn = iconButton(context, Symbol.CHEVRON_DOWN, SECONDARY);
+        collapseBtn.setRotation(180f);
+        collapseBtn.setContentDescription(context.getString(R.string.cue_collapse_bar));
+        collapseBtn.setTooltipText(context.getString(R.string.cue_collapse_bar));
+        collapseBtn.setOnClickListener(v -> {
+            cueBarOpen = false;
+            updateCueBar();
+        });
+        bar.addView(collapseBtn, new LinearLayout.LayoutParams(ctrlH, ctrlH));
+
+        return bar;
+    }
+
+    private void toggleCueBar() {
+        cueBarOpen = !cueBarOpen;
+        updateCueBar();
+    }
+
+    private void updateCueBarPosition() {
+        if (cueBar == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) cueBar.getLayoutParams();
+        int topMargin = safeTop + dp(context, 8) + (showToolbar ? toolbarHeight + dp(context, 6) : 0);
+        if (lp.topMargin != topMargin) {
+            lp.topMargin = topMargin;
+            cueBar.setLayoutParams(lp);
+        }
+    }
+
+    private void updateCueBar() {
+        if (cueBar == null) return;
+        if (panes.isEmpty()) {
+            cueBarOpen = false;
+        }
+        boolean visible = !panes.isEmpty() && showToolbar && cueBarOpen;
+        cueBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (cueModeButton != null) {
+            boolean hasMarks = playbackTools.cueCount() > 0;
+            boolean activeMode = visible || hasMarks;
+            cueModeButton.setImageDrawable(new ControlIcon(context, Symbol.CUE, activeMode ? ACCENT : FOREGROUND));
+            cueModeButton.setBackground(visible ? shape(context, ACCENT_SOFT, 18, 0) : normalCueModeBg);
+        }
+        for (VideoPane pane : panes) {
+            pane.setCueModeActive(visible);
+        }
+        if (!visible) return;
+        updateCueBarPosition();
+        String gear = SyncCueAlignment.formatStepLabel(playbackTools.stepMs());
+        cueGearButton.setText(gear + " ▾");
+        cueStepBackButton.setText(context.getString(R.string.cue_step_back_btn, gear));
+        boolean hasCues = playbackTools.cueCount() > 0;
+        boolean allMarked = playbackTools.areAllLinkableMarked();
+        cueMarkAllButton.setText(allMarked ? R.string.cue_unmark_all : R.string.cue_mark_all);
+        cueMarkAllButton.setTextColor(allMarked ? ACCENT : FOREGROUND);
+        cueMarkAllButton.setBackground(shape(context, allMarked ? ACCENT_SOFT : SURFACE_SUBTLE, 20, 0));
+        cueStepBackButton.setEnabled(hasCues);
+        cueStepBackButton.setAlpha(hasCues ? 1f : 0.45f);
+        updateCueBarStatus();
+    }
+
+    private void updateCueBarStatus() {
+        if (cueStatusView == null) return;
+        int count = playbackTools.cueCount();
+        Long remaining = playbackTools.remainingToCueMs();
+        if (count <= 0 || remaining == null) {
+            String emptyText = context.getString(R.string.cue_bar_empty);
+            if (!android.text.TextUtils.equals(cueStatusView.getText(), emptyText)) {
+                cueStatusView.setText(emptyText);
+            }
+            return;
+        }
+        String label;
+        if (remaining > 150L) {
+            label = context.getString(R.string.cue_bar_waiting, count,
+                    String.format(java.util.Locale.US, "%.1fs", remaining / 1000d));
+        } else if (remaining >= -400L) {
+            label = context.getString(R.string.cue_bar_at_cue, count);
+        } else {
+            label = context.getString(R.string.cue_bar_passed, count,
+                    String.format(java.util.Locale.US, "%.1fs", (-remaining) / 1000d));
+        }
+        if (!android.text.TextUtils.equals(cueStatusView.getText(), label)) {
+            cueStatusView.setText(label);
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -932,6 +1086,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         menuAction(panel, R.string.canvas_seed_generate, seedDialogs::generate);
         menuAction(panel, R.string.canvas_seed_import, this::showSeedImport);
         menuAction(panel, R.string.layout_title, this::chooseLayout);
+        menuAction(panel, R.string.cue_align_mode, this::toggleCueBar);
         menuAction(panel, R.string.pt_tools, () -> playbackTools.show(selectedPane));
         menuAction(panel, R.string.canvas_library, () -> library.show(stageWidth, stageHeight));
         menuAction(panel, R.string.watch_history, this::showHistory);
@@ -1044,6 +1199,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
         stage.setVisibility(hasVideos ? View.VISIBLE : View.GONE);
         floatingToolbar.setVisibility(hasVideos && showToolbar ? View.VISIBLE : View.GONE);
         revealPill.setVisibility(hasVideos && !showToolbar ? View.VISIBLE : View.GONE);
+        updateCueBar();
         add.setText(context.getString(R.string.add_count, panes.size(), capacity));
         emptyCapacity.setText(context.getString(R.string.pane_limit_action, capacity));
         emptyDescription.setText(context.getString(R.string.empty_description, capacity));
@@ -2243,6 +2399,7 @@ public final class PlayerWorkspaceView extends FrameLayout implements VideoPane.
                 showControls, showTitles, alwaysShowResize,
                 this::onPlaybackChanged, this::remove, this);
         pane.setTools(playbackTools);
+        pane.setCueModeActive(cueBarOpen);
         pane.seekToMs(history.resumeAt(source));
         pane.setAudioFocus(focusVolume, focusSuspended);
         return pane;

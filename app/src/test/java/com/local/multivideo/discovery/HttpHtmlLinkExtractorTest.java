@@ -80,4 +80,46 @@ public class HttpHtmlLinkExtractorTest {
         assertEquals("https://site.example.com/video/902", result.links.get(1).url);
         assertEquals(ExtractedLink.LinkKind.VIDEO_CANDIDATE, result.links.get(0).kind);
     }
+
+    @Test
+    public void extractsMetaDescriptionAndFiltersNavChromeWhileKeepingPureImageCards() {
+        String html = """
+                <html>
+                  <head>
+                    <title>精选视频站</title>
+                    <meta name="description" content="高清纪录片与旅行风光视频合集展示页">
+                  </head>
+                  <body>
+                    <header><nav>
+                      <a href="/home">首页</a>
+                      <a href="/login">登录</a>
+                      <a href="/category/nature">自然分类</a>
+                    </nav></header>
+                    <main>
+                      <div class="card">
+                        <a href="/video/501" title="阿尔卑斯雪山延时摄影全记录"><img src="/cover/501.jpg" alt="阿尔卑斯雪山延时摄影封面说明"></a>
+                        <span>12:34</span>
+                      </div>
+                    </main>
+                  </body>
+                </html>
+                """;
+        HttpHtmlLinkExtractor extractor = new HttpHtmlLinkExtractor();
+        PageLinkExtractor.Result result = extractor.parseHtml("https://demo.example.com/", html);
+
+        assertEquals("高清纪录片与旅行风光视频合集展示页", result.pageDescription);
+        assertFalse(result.links.stream().anyMatch(l -> l.url.endsWith("/login")));
+        assertFalse(result.links.stream().anyMatch(l -> l.url.endsWith("/home")));
+        assertTrue(result.links.stream().anyMatch(l -> l.url.endsWith("/category/nature")
+                && l.kind == ExtractedLink.LinkKind.CATEGORY));
+        ExtractedLink videoCard = result.links.stream()
+                .filter(l -> l.url.endsWith("/video/501"))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(ExtractedLink.LinkKind.VIDEO_CANDIDATE, videoCard.kind);
+        assertTrue(videoCard.hasThumbnailHint);
+        assertTrue(videoCard.hasDurationHint);
+        assertEquals("阿尔卑斯雪山延时摄影封面说明", videoCard.summaryHint);
+        assertTrue(videoCard.videoFeatureScore >= 70);
+    }
 }

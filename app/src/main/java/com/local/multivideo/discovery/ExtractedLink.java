@@ -16,15 +16,27 @@ public final class ExtractedLink {
     public final boolean hasDurationHint;
     public final boolean hasThumbnailHint;
     public final LinkKind kind;
+    public final boolean inNavChrome;
+    public final String summaryHint;
+    public final int videoFeatureScore;
 
     public ExtractedLink(String url, String anchorText, String contextText,
                          boolean hasDurationHint, boolean hasThumbnailHint, LinkKind kind) {
+        this(url, anchorText, contextText, hasDurationHint, hasThumbnailHint, kind, false, "", 0);
+    }
+
+    public ExtractedLink(String url, String anchorText, String contextText,
+                         boolean hasDurationHint, boolean hasThumbnailHint, LinkKind kind,
+                         boolean inNavChrome, String summaryHint, int videoFeatureScore) {
         this.url = url == null ? "" : url.trim();
         this.anchorText = anchorText == null ? "" : anchorText.trim();
         this.contextText = contextText == null ? "" : contextText.trim();
         this.hasDurationHint = hasDurationHint;
         this.hasThumbnailHint = hasThumbnailHint;
         this.kind = kind == null ? LinkKind.UNKNOWN : kind;
+        this.inNavChrome = inNavChrome;
+        this.summaryHint = summaryHint == null ? "" : summaryHint.trim();
+        this.videoFeatureScore = videoFeatureScore;
     }
 
     ExtractedLink withKind(LinkKind newKind) {
@@ -32,7 +44,18 @@ public final class ExtractedLink {
             return this;
         }
         return new ExtractedLink(this.url, this.anchorText, this.contextText,
-                this.hasDurationHint, this.hasThumbnailHint, newKind);
+                this.hasDurationHint, this.hasThumbnailHint, newKind,
+                this.inNavChrome, this.summaryHint, this.videoFeatureScore);
+    }
+
+    ExtractedLink withKindAndScore(LinkKind newKind, int newVideoFeatureScore) {
+        LinkKind resolvedKind = newKind == null ? this.kind : newKind;
+        if (resolvedKind == this.kind && newVideoFeatureScore == this.videoFeatureScore) {
+            return this;
+        }
+        return new ExtractedLink(this.url, this.anchorText, this.contextText,
+                this.hasDurationHint, this.hasThumbnailHint, resolvedKind,
+                this.inNavChrome, this.summaryHint, newVideoFeatureScore);
     }
 
     /**
@@ -45,10 +68,14 @@ public final class ExtractedLink {
         }
         String mergedAnchor = pickRicherText(this.anchorText, other.anchorText);
         String mergedContext = pickRicherText(this.contextText, other.contextText);
+        String mergedSummary = pickRicherText(this.summaryHint, other.summaryHint);
         boolean duration = this.hasDurationHint || other.hasDurationHint;
         boolean thumb = this.hasThumbnailHint || other.hasThumbnailHint;
+        boolean mergedNav = this.inNavChrome && other.inNavChrome;
+        int mergedFeatureScore = Math.max(this.videoFeatureScore, other.videoFeatureScore);
         LinkKind mergedKind = pickStrongerKind(this.kind, other.kind, duration, thumb);
-        return new ExtractedLink(this.url, mergedAnchor, mergedContext, duration, thumb, mergedKind);
+        return new ExtractedLink(this.url, mergedAnchor, mergedContext, duration, thumb, mergedKind,
+                mergedNav, mergedSummary, mergedFeatureScore);
     }
 
     private static String pickRicherText(String first, String second) {

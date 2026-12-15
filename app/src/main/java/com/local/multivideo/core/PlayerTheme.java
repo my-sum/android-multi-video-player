@@ -187,7 +187,7 @@ public final class PlayerTheme {
     public enum Symbol {
         PLAY, PAUSE, SOUND, MUTE, CLOSE, RETRY, RESIZE, SETTINGS, HIDE_BAR, SHOW_BAR,
         PLAYLIST, GLOBE, DRAG_HANDLE, PLUS, BACK, FORWARD, FOLDER, HOME, MORE, STAR, GRID,
-        VIDEO_SCREEN, CHEVRON_DOWN, SEARCH, LOCK, DOWNLOAD, CAPTURE, HISTORY
+        VIDEO_SCREEN, CHEVRON_DOWN, SEARCH, LOCK, DOWNLOAD, CAPTURE, HISTORY, CUE, REWIND
     }
 
     public static final class ControlIcon extends Drawable {
@@ -454,6 +454,24 @@ public final class PlayerTheme {
                     canvas.drawCircle(12, 12, 8.2f, paint);
                     canvas.drawLine(12, 7.5f, 12, 12, paint);
                     canvas.drawLine(12, 12, 15, 14, paint);
+                }
+                case CUE -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(6.5f, 4.5f, 6.5f, 19.5f, paint);
+                    path.moveTo(6.5f, 5.5f);
+                    path.lineTo(18.5f, 5.5f);
+                    path.lineTo(15.2f, 9.5f);
+                    path.lineTo(18.5f, 13.5f);
+                    path.lineTo(6.5f, 13.5f);
+                    canvas.drawPath(path, paint);
+                }
+                case REWIND -> {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawArc(5.2f, 5.2f, 18.8f, 18.8f, -35, 295, false, paint);
+                    path.moveTo(5.2f, 5.8f);
+                    path.lineTo(5.2f, 10.6f);
+                    path.lineTo(10.0f, 10.6f);
+                    canvas.drawPath(path, paint);
                 }
             }
             canvas.restore();

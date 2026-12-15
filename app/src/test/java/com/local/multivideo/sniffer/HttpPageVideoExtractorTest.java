@@ -66,4 +66,13 @@ public class HttpPageVideoExtractorTest {
         assertTrue(urls.contains("https://cdn.demo.net/v/alt.mp4"));
         assertTrue(HttpPageVideoExtractor.hasVideoPlayerSignal(html, "https://site.demo.net/play/1"));
     }
+
+    @Test
+    public void extractsMetaAndOgPageDescriptionInBothAttributeOrders() {
+        String html1 = "<html><head><meta name=\"description\" content=\"冰岛环岛自驾纪录片 &amp; 航拍\"></head></html>";
+        assertEquals("冰岛环岛自驾纪录片 & 航拍", HttpPageVideoExtractor.extractPageDescription(html1));
+
+        String html2 = "<html><head><meta content='OpenGraph 视频详情页简介' property='og:description'></head></html>";
+        assertEquals("OpenGraph 视频详情页简介", HttpPageVideoExtractor.extractPageDescription(html2));
+    }
 }

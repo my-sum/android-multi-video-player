@@ -151,6 +151,8 @@ final class VideoPane {
     private final ImageButton swapButton;
     private final ImageButton audioButton;
     private final Drawable normalAudioBackground;
+    private final ImageButton cueButton;
+    private final Drawable normalCueBackground;
     private final ImageButton toolsButton;
     private final ImageButton closeButton;
     private final LinearLayout messageBox;
@@ -226,6 +228,7 @@ final class VideoPane {
     private boolean showControls;
     private boolean showTitle;
     private boolean alwaysShowResize;
+    private boolean cueModeActive;
     private boolean overlayVisible;
     private boolean wideEnoughForTime;
     private boolean allowResizeHandle = true;
@@ -352,6 +355,24 @@ final class VideoPane {
         titleView.setGravity(Gravity.CENTER_VERTICAL);
         attachHeaderDrag(titleView);
         header.addView(titleView, new LinearLayout.LayoutParams(0, MATCH, 1));
+        cueButton = iconButton(context, Symbol.CUE, ON_VIDEO);
+        normalCueBackground = cueButton.getBackground();
+        cueButton.setVisibility(View.GONE);
+        cueButton.setContentDescription(context.getString(R.string.cue_mark_desc, source.title));
+        cueButton.setOnClickListener(v -> {
+            stageCallbacks.onBringToFront(this);
+            if (tools != null) tools.toggleCue(this);
+            scheduleOverlayHide();
+        });
+        cueButton.setOnLongClickListener(v -> {
+            if (tools != null && tools.hasCue(this)) {
+                tools.clearCue(this);
+                scheduleOverlayHide();
+                return true;
+            }
+            return false;
+        });
+        header.addView(cueButton, new LinearLayout.LayoutParams(titleHeight, MATCH));
         toolsButton = iconButton(context, Symbol.MORE, ON_VIDEO);
         toolsButton.setVisibility(View.GONE);
         toolsButton.setOnClickListener(v -> {
@@ -473,8 +494,24 @@ final class VideoPane {
     void setTools(PlaybackTools playbackTools) {
         tools = playbackTools;
         tools.attach(this);
+        cueButton.setVisibility(View.VISIBLE);
         toolsButton.setVisibility(View.VISIBLE);
+        updateCueState();
         updateAudioButton();
+    }
+
+    void updateCueState() {
+        boolean marked = tools != null && tools.hasCue(this);
+        cueButton.setImageDrawable(new ControlIcon(context, Symbol.CUE, marked ? ACCENT : ON_VIDEO));
+        cueButton.setBackground(marked ? shape(context, ACCENT_SOFT, 18, 0) : normalCueBackground);
+    }
+
+    void setCueModeActive(boolean active) {
+        if (cueModeActive != active) {
+            cueModeActive = active;
+            header.setVisibility((showTitle || cueModeActive) && (!thumbnailMode || overlayVisible || cueModeActive)
+                    ? View.VISIBLE : View.GONE);
+        }
     }
 
     VideoSource getSource() {
@@ -557,6 +594,7 @@ final class VideoPane {
         this.appliedAudioDisabled = null;
 
         titleView.setText(newSource.title);
+        cueButton.setContentDescription(context.getString(R.string.cue_mark_desc, newSource.title));
         closeButton.setContentDescription(context.getString(R.string.remove_video, newSource.title));
         swapButton.setContentDescription(context.getString(R.string.swap_video, newSource.title));
         resizeHandle.setContentDescription(context.getString(R.string.resize_video, newSource.title));
@@ -1064,6 +1102,7 @@ final class VideoPane {
         header.setPadding(spec.headerPadStart, 0, spec.headerPadEnd,
                 spec.headerHeight < titleHeight ? 0 : dp(context, 2));
         setFrameSize(header, MATCH, spec.headerHeight);
+        setLinearWidth(cueButton, spec.headerHeight, 0f);
         setLinearWidth(toolsButton, spec.headerHeight, 0f);
         if (closeButton.getParent() == header) {
             setLinearWidth(closeButton, spec.headerHeight, 0f);
@@ -1208,7 +1247,8 @@ final class VideoPane {
 
     private void setOverlayVisible(boolean visible) {
         overlayVisible = visible;
-        header.setVisibility(showTitle && (!thumbnailMode || visible) ? View.VISIBLE : View.GONE);
+        header.setVisibility((showTitle || cueModeActive) && (!thumbnailMode || visible || cueModeActive)
+                ? View.VISIBLE : View.GONE);
         controls.setVisibility(isControlsVisible() ? View.VISIBLE : View.GONE);
         floatingClose.setVisibility(!showTitle && visible ? View.VISIBLE : View.GONE);
         updateResizeHandleVisibility();

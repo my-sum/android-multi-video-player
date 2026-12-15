@@ -19,6 +19,7 @@ public interface PageLinkExtractor {
     final class Result {
         public final String finalUrl;
         public final String pageTitle;
+        public final String pageDescription;
         public final List<ExtractedLink> links;
         public final String extractorName;
         public final boolean jsRenderedLikely;
@@ -29,7 +30,7 @@ public interface PageLinkExtractor {
 
         public Result(String finalUrl, String pageTitle, List<ExtractedLink> links,
                       String extractorName, boolean jsRenderedLikely) {
-            this(finalUrl, pageTitle, links, extractorName, jsRenderedLikely,
+            this(finalUrl, pageTitle, "", links, extractorName, jsRenderedLikely,
                     200, false, false, Collections.emptyList());
         }
 
@@ -37,8 +38,17 @@ public interface PageLinkExtractor {
                       String extractorName, boolean jsRenderedLikely,
                       int httpStatus, boolean antiBotDetected,
                       boolean hasDirectVideoSignal, List<String> directVideoUrls) {
+            this(finalUrl, pageTitle, "", links, extractorName, jsRenderedLikely,
+                    httpStatus, antiBotDetected, hasDirectVideoSignal, directVideoUrls);
+        }
+
+        public Result(String finalUrl, String pageTitle, String pageDescription,
+                      List<ExtractedLink> links, String extractorName, boolean jsRenderedLikely,
+                      int httpStatus, boolean antiBotDetected,
+                      boolean hasDirectVideoSignal, List<String> directVideoUrls) {
             this.finalUrl = finalUrl == null ? "" : finalUrl.trim();
             this.pageTitle = pageTitle == null ? "" : pageTitle.trim();
+            this.pageDescription = pageDescription == null ? "" : pageDescription.trim();
             this.links = links == null ? Collections.emptyList() : Collections.unmodifiableList(links);
             this.extractorName = extractorName == null ? "" : extractorName;
             this.jsRenderedLikely = jsRenderedLikely;

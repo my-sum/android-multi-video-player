@@ -266,6 +266,13 @@ public final class PageVideoSniffer {
                   var mc = resolveUrl(metas[m].getAttribute('content') || '', base);
                   if (mc) window.MultiVideoSniffer.onVideoFound(mc, docTitle, '', '');
                 }
+                if (doc === document && window.MultiVideoSniffer.onPageDescription) {
+                  var descEl = doc.querySelector('meta[name="description"], meta[property="og:description"], meta[name="twitter:description"]');
+                  if (descEl) {
+                    var dc = (descEl.getAttribute('content') || '').replace(/\\s+/g, ' ').trim();
+                    if (dc) window.MultiVideoSniffer.onPageDescription(dc.substring(0, 160));
+                  }
+                }
                 var iframes = doc.querySelectorAll('iframe');
                 for (var f = 0; f < iframes.length; f++) {
                   var frame = iframes[f];
@@ -316,6 +323,7 @@ public final class PageVideoSniffer {
     private volatile String webUserAgent = VideoSniffer.cleanMobileUserAgent(null);
     private volatile String activePageUrl = "";
     private volatile String activePageTitle = "";
+    private volatile String activePageDescription = "";
     private volatile boolean inIframeFollow;
     private int iframeFollowsUsed;
 
@@ -352,6 +360,10 @@ public final class PageVideoSniffer {
 
     public boolean isLiveWebViewHit(VideoSource source) {
         return source != null && source.uri != null && webViewHitUrls.contains(source.uri.toString());
+    }
+
+    public String getLastPageDescription() {
+        return activePageDescription == null ? "" : activePageDescription;
     }
 
     /**
@@ -395,6 +407,7 @@ public final class PageVideoSniffer {
         triedIframeUrls.clear();
         activePageUrl = url;
         activePageTitle = titleHint == null ? "" : titleHint.trim();
+        activePageDescription = "";
 
         Map<String, String> safeHeaders = headers == null ? Collections.emptyMap() : new LinkedHashMap<>(headers);
 
@@ -412,10 +425,15 @@ public final class PageVideoSniffer {
 
         if (tryHttpFirst) {
             probeExecutor.execute(() -> {
-                List<VideoSource> httpHits = HttpPageVideoExtractor.extractFromPageUrl(
-                        url, activePageTitle, safeHeaders, webUserAgent);
+                HttpPageVideoExtractor.PageExtractionResult httpResult =
+                        HttpPageVideoExtractor.extractDetailedFromPageUrl(
+                                url, activePageTitle, safeHeaders, webUserAgent);
+                List<VideoSource> httpHits = httpResult.sources;
                 if (sessionId != activeSessionId) {
                     return;
+                }
+                if (httpResult.pageDescription != null && !httpResult.pageDescription.isBlank()) {
+                    activePageDescription = httpResult.pageDescription;
                 }
                 mainHandler.post(() -> {
                     if (sessionId != activeSessionId || !running) {
@@ -829,6 +847,17 @@ public final class PageVideoSniffer {
                     registerCandidateIframe(iframeUrl, width, height);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void onPageDescription(String description) {
+            if (!running || inIframeFollow || description == null || description.isBlank()) {
+                return;
+            }
+            String trimmed = description.trim();
+            if (trimmed.length() > activePageDescription.length()) {
+                activePageDescription = trimmed;
+            }
         }
     }
 }

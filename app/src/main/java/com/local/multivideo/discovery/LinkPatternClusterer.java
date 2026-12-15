@@ -103,7 +103,9 @@ public final class LinkPatternClusterer {
 
             for (int idx : indices) {
                 ExtractedLink link = links.get(idx);
-                if (link.kind == ExtractedLink.LinkKind.UNKNOWN) {
+                if (link.kind == ExtractedLink.LinkKind.UNKNOWN
+                        && !link.inNavChrome
+                        && link.videoFeatureScore > LinkHeuristicScorer.SCORE_HEAVY_NOISE_PENALTY) {
                     promote[idx] = true;
                 }
             }
@@ -112,7 +114,12 @@ public final class LinkPatternClusterer {
         List<ExtractedLink> result = new ArrayList<>(links.size());
         for (int i = 0; i < links.size(); i++) {
             ExtractedLink link = links.get(i);
-            result.add(promote[i] ? link.withKind(ExtractedLink.LinkKind.VIDEO_CANDIDATE) : link);
+            if (promote[i]) {
+                int boostedScore = link.videoFeatureScore + LinkHeuristicScorer.SCORE_CLUSTER_PROMOTED;
+                result.add(link.withKindAndScore(ExtractedLink.LinkKind.VIDEO_CANDIDATE, boostedScore));
+            } else {
+                result.add(link);
+            }
         }
         return result;
     }

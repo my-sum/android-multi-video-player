@@ -42,6 +42,24 @@ public final class HttpPageVideoExtractor {
     private static final Pattern TITLE_PATTERN = Pattern.compile(
             "<title[^>]*>([^<]{1,200})</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
+    private static final Pattern META_DESC_ATTR_FIRST = Pattern.compile(
+            "<meta\\b[^>]*\\b(?:name|property)\\s*=\\s*[\"'](?:description|og:description|twitter:description)[\"'][^>]*\\bcontent\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')",
+            Pattern.CASE_INSENSITIVE);
+
+    private static final Pattern META_DESC_CONTENT_FIRST = Pattern.compile(
+            "<meta\\b[^>]*\\bcontent\\s*=\\s*(?:\"([^\"]+)\"|'([^']+)')[^>]*\\b(?:name|property)\\s*=\\s*[\"'](?:description|og:description|twitter:description)[\"']",
+            Pattern.CASE_INSENSITIVE);
+
+    public static final class PageExtractionResult {
+        public final List<VideoSource> sources;
+        public final String pageDescription;
+
+        public PageExtractionResult(List<VideoSource> sources, String pageDescription) {
+            this.sources = sources == null ? Collections.emptyList() : sources;
+            this.pageDescription = pageDescription == null ? "" : pageDescription.trim();
+        }
+    }
+
     private static final Pattern META_VIDEO_PATTERN = Pattern.compile(
             "<meta[^>]+(?:property|name)=[\"'](?:og:video|og:video:url|og:video:secure_url|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']",
             Pattern.CASE_INSENSITIVE);
@@ -90,13 +108,21 @@ public final class HttpPageVideoExtractor {
             String titleHint,
             Map<String, String> requestHeaders,
             String fallbackUserAgent) {
+        return extractDetailedFromPageUrl(pageUrl, titleHint, requestHeaders, fallbackUserAgent).sources;
+    }
+
+    public static PageExtractionResult extractDetailedFromPageUrl(
+            String pageUrl,
+            String titleHint,
+            Map<String, String> requestHeaders,
+            String fallbackUserAgent) {
         if (pageUrl == null || pageUrl.isBlank()) {
-            return Collections.emptyList();
+            return new PageExtractionResult(Collections.emptyList(), "");
         }
         String effectiveUa = resolveUserAgent(requestHeaders, fallbackUserAgent);
         FetchResult mainPage = fetchUrl(pageUrl, requestHeaders, null, effectiveUa);
         if (mainPage == null) {
-            return Collections.emptyList();
+            return new PageExtractionResult(Collections.emptyList(), "");
         }
 
         // Direct media redirect (pageUrl itself redirects straight to a video stream).
@@ -108,15 +134,18 @@ public final class HttpPageVideoExtractor {
             Map<String, String> merged = VideoSniffer.collectHeaders(
                     mainPage.finalUrl, requestHeaders, pageUrl, effectiveUa);
             String title = VideoSniffer.resolveTitle(titleHint, Uri.parse(mainPage.finalUrl));
-            return Collections.singletonList(
-                    VideoSource.web(mainPage.finalUrl, title, directMime, merged, pageUrl, null));
+            return new PageExtractionResult(
+                    Collections.singletonList(
+                            VideoSource.web(mainPage.finalUrl, title, directMime, merged, pageUrl, null)),
+                    "");
         }
 
         if (mainPage.body == null || mainPage.body.isBlank()) {
-            return Collections.emptyList();
+            return new PageExtractionResult(Collections.emptyList(), "");
         }
 
         String resolvedTitle = resolvePageTitle(titleHint, mainPage.body);
+        String pageDescription = extractPageDescription(mainPage.body);
         Set<String> foundUrls = new LinkedHashSet<>(extractMediaUrlsFromHtml(mainPage.body, mainPage.finalUrl));
 
         // If main HTML didn't expose direct video URLs, follow up to 2 player embed iframes over pure HTTP.
@@ -145,7 +174,7 @@ public final class HttpPageVideoExtractor {
         }
 
         if (foundUrls.isEmpty()) {
-            return Collections.emptyList();
+            return new PageExtractionResult(Collections.emptyList(), pageDescription);
         }
 
         List<VideoSource> sources = new ArrayList<>(foundUrls.size());
@@ -165,7 +194,51 @@ public final class HttpPageVideoExtractor {
                 sources.add(source);
             }
         }
-        return sources;
+        return new PageExtractionResult(sources, pageDescription);
+    }
+
+    /**
+     * Extracts {@code <meta name="description">}, {@code og:description}, or
+     * {@code twitter:description} from raw HTML (unit-testable without Android runtime).
+     */
+    public static String extractPageDescription(String rawHtml) {
+        if (rawHtml == null || rawHtml.isBlank()) {
+            return "";
+        }
+        String head = rawHtml.length() > 24_000 ? rawHtml.substring(0, 24_000) : rawHtml;
+        String found = findBestMetaDescription(META_DESC_ATTR_FIRST, head);
+        if (found.isEmpty()) {
+            found = findBestMetaDescription(META_DESC_CONTENT_FIRST, head);
+        }
+        if (found.length() > 160) {
+            found = found.substring(0, 160).trim();
+        }
+        return found;
+    }
+
+    private static String findBestMetaDescription(Pattern pattern, String html) {
+        Matcher m = pattern.matcher(html);
+        String best = "";
+        while (m.find()) {
+            String raw = m.group(1) != null ? m.group(1) : m.group(2);
+            if (raw == null) {
+                continue;
+            }
+            String cleaned = raw
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .replace("&apos;", "'")
+                    .replace("&nbsp;", " ")
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            if (cleaned.length() > best.length()) {
+                best = cleaned;
+            }
+        }
+        return best;
     }
 
     /**

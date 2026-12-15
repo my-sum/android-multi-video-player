@@ -93,6 +93,8 @@ public final class DiscoveryEngine {
 
     private static final long SNIFF_WAIT_TIMEOUT_MS = 18_000L;
     private static final int MAX_UNKNOWN_PROBE_PROMOTIONS_PER_PAGE = 8;
+    private static final int MAX_VIDEO_CANDIDATES_PER_PAGE = 15;
+    private static final int MAX_CATEGORY_LINKS_PER_PAGE = 6;
 
     private final Context appContext;
     private final DiscoveryConfigStore configStore;
@@ -226,9 +228,15 @@ public final class DiscoveryEngine {
                     discoveryStore.finishFrontier(entry.urlKey, true);
                     continue;
                 }
+                boolean hasDuration = LinkHeuristicScorer.hasDurationHint(entry.anchorText, entry.contextText);
+                int baseFeatureScore = Math.max(
+                        LinkHeuristicScorer.VIDEO_CANDIDATE_SCORE_THRESHOLD,
+                        LinkHeuristicScorer.scoreVideoFeatures(
+                                entry.url, entry.anchorText, hasDuration, false, false));
                 ExtractedLink synthetic = new ExtractedLink(
                         entry.url, entry.anchorText, entry.contextText,
-                        true, false, ExtractedLink.LinkKind.VIDEO_CANDIDATE);
+                        hasDuration, false, ExtractedLink.LinkKind.VIDEO_CANDIDATE,
+                        false, entry.contextText, baseFeatureScore);
                 InterestMatcher.ScoreResult scoreResult = InterestMatcher.scoreLink(seed, synthetic, learnedWeights);
                 if (scoreResult.blocked || !scoreResult.shouldSniffVideo) {
                     discoveryStore.finishFrontier(entry.urlKey, true);
@@ -263,8 +271,10 @@ public final class DiscoveryEngine {
                         continue;
                     }
                     List<String> archivedCats = categoryArchiveStore.archiveToMatchingCategories(normalized);
+                    String resolvedDesc = LinkHeuristicScorer.resolveVideoDescription(
+                            result.pageDescription, entry.contextText, entry.anchorText);
                     DiscoveredVideo discovered = DiscoveredVideo.create(
-                            seed.id, normalized, entry.contextText, scoreResult.reason, entry.score);
+                            seed.id, normalized, resolvedDesc, scoreResult.reason, entry.score);
                     if (discoveryStore.addDiscovered(discovered, playlistStore)) {
                         videosFound++;
                         lastAddedTitle = normalized.title;
@@ -323,10 +333,12 @@ public final class DiscoveryEngine {
             String pageTitleHint = !extracted.pageTitle.isBlank() ? extracted.pageTitle : entry.anchorText;
             boolean pageProducedVideo = false;
             if (extracted.hasDirectVideoSignal && !discoveryStore.isPageSeen(effectivePageUrl)) {
+                String directDesc = LinkHeuristicScorer.resolveVideoDescription(
+                        extracted.pageDescription, entry.contextText, pageTitleHint);
                 VideoSource directBest = buildBestDirectVideo(extracted, effectivePageUrl, pageTitleHint);
                 if (directBest != null) {
                     pageProducedVideo = trySaveDiscoveredVideo(
-                            seed, effectivePageUrl, pageTitleHint, entry.contextText,
+                            seed, effectivePageUrl, pageTitleHint, directDesc,
                             "页面直出视频", entry.score, directBest, filters);
                     if (pageProducedVideo) {
                         videosFound++;
@@ -346,8 +358,13 @@ public final class DiscoveryEngine {
                             videosFound, targetVideos, "检测到播放器，正在深度嗅探…");
                     SniffResult dualSniff = sniffBestVideoOnMainThread(effectivePageUrl, pageTitleHint);
                     if (!cancelled.get() && configStore.findById(seed.id) == seed && dualSniff.source != null) {
+                        String dualDesc = LinkHeuristicScorer.resolveVideoDescription(
+                                !dualSniff.pageDescription.isBlank()
+                                        ? dualSniff.pageDescription
+                                        : extracted.pageDescription,
+                                entry.contextText, pageTitleHint);
                         pageProducedVideo = trySaveDiscoveredVideo(
-                                seed, effectivePageUrl, pageTitleHint, entry.contextText,
+                                seed, effectivePageUrl, pageTitleHint, dualDesc,
                                 "页面播放器识别", entry.score, dualSniff.source, filters);
                         if (pageProducedVideo) {
                             videosFound++;
@@ -376,8 +393,8 @@ public final class DiscoveryEngine {
                     break;
                 }
             }
-            int unknownPromoted = 0;
-            List<DiscoveryStore.FrontierCandidate> frontierBatch = new ArrayList<>(extracted.links.size());
+            List<DiscoveryStore.FrontierCandidate> rawBatch = new ArrayList<>(extracted.links.size());
+            List<DiscoveryStore.FrontierCandidate> unknownProbePool = new ArrayList<>();
 
             for (ExtractedLink rawChild : extracted.links) {
                 if (cancelled.get()) {
@@ -391,23 +408,30 @@ public final class DiscoveryEngine {
                 }
                 if (child.kind == ExtractedLink.LinkKind.VIDEO_CANDIDATE) {
                     if (nextDepth <= seed.maxDepth && scoreResult.shouldSniffVideo) {
-                        frontierBatch.add(new DiscoveryStore.FrontierCandidate(child, nextDepth, scoreResult.score));
+                        rawBatch.add(new DiscoveryStore.FrontierCandidate(child, nextDepth, scoreResult.score));
                     }
                 } else if (child.kind == ExtractedLink.LinkKind.UNKNOWN
                         && !hasExplicitVideoCandidates
-                        && unknownPromoted < MAX_UNKNOWN_PROBE_PROMOTIONS_PER_PAGE
+                        && !child.inNavChrome
                         && (child.hasThumbnailHint || child.anchorText.length() >= 8)
                         && nextDepth <= seed.maxDepth
                         && scoreResult.shouldSniffVideo) {
-                    // Fallback probe: when a page yields zero explicit video URLs, promote top
-                    // thumbnail/titled UNKNOWN links so custom-URL sites don't starve at 0 sniffs.
+                    // Fallback probe: collect UNKNOWN thumbnail/titled cards, then promote highest-scored Top-K.
                     ExtractedLink probed = child.withKind(ExtractedLink.LinkKind.VIDEO_CANDIDATE);
-                    frontierBatch.add(new DiscoveryStore.FrontierCandidate(probed, nextDepth, scoreResult.score - 0.5));
-                    unknownPromoted++;
+                    unknownProbePool.add(new DiscoveryStore.FrontierCandidate(probed, nextDepth, scoreResult.score - 5.0));
                 } else if (nextDepth < seed.maxDepth && scoreResult.shouldFollow) {
-                    frontierBatch.add(new DiscoveryStore.FrontierCandidate(child, nextDepth, scoreResult.score));
+                    rawBatch.add(new DiscoveryStore.FrontierCandidate(child, nextDepth, scoreResult.score));
                 }
             }
+            if (!unknownProbePool.isEmpty()) {
+                unknownProbePool.sort((a, b) -> Double.compare(b.score, a.score));
+                int promoteCount = Math.min(MAX_UNKNOWN_PROBE_PROMOTIONS_PER_PAGE, unknownProbePool.size());
+                for (int i = 0; i < promoteCount; i++) {
+                    rawBatch.add(unknownProbePool.get(i));
+                }
+            }
+            List<DiscoveryStore.FrontierCandidate> frontierBatch = LinkHeuristicScorer.selectTopCandidates(
+                    rawBatch, MAX_VIDEO_CANDIDATES_PER_PAGE, MAX_CATEGORY_LINKS_PER_PAGE);
             if (!cancelled.get() && !frontierBatch.isEmpty()) {
                 configStore.enqueueBatchIfCurrent(seed, frontierBatch);
             }
@@ -448,12 +472,12 @@ public final class DiscoveryEngine {
         return settings.videosPerRun;
     }
 
-    private record SniffResult(VideoSource source, boolean timedOut) {}
+    private record SniffResult(VideoSource source, boolean timedOut, String pageDescription) {}
 
     private SniffResult sniffBestVideoOnMainThread(String pageUrl, String titleHint) {
         CountDownLatch latch = new CountDownLatch(1);
         activeSniffLatch = latch;
-        AtomicReference<SniffResult> bestRef = new AtomicReference<>(new SniffResult(null, true));
+        AtomicReference<SniffResult> bestRef = new AtomicReference<>(new SniffResult(null, true, ""));
 
         mainHandler.post(() -> {
             if (cancelled.get()) {
@@ -463,7 +487,8 @@ public final class DiscoveryEngine {
             if (activeSniffer == null) {
                 activeSniffer = new PageVideoSniffer(appContext);
             }
-            activeSniffer.sniff(pageUrl, titleHint, null, new PageVideoSniffer.Listener() {
+            final PageVideoSniffer snifferRef = activeSniffer;
+            snifferRef.sniff(pageUrl, titleHint, null, new PageVideoSniffer.Listener() {
                 @Override
                 public void onHitsUpdated(List<VideoSource> hits) {
                     // Wait for settle/completion to pick the highest-ranked main video.
@@ -471,7 +496,11 @@ public final class DiscoveryEngine {
 
                 @Override
                 public void onCompleted(List<VideoSource> hits, boolean timedOut) {
-                    bestRef.set(new SniffResult(hits == null || hits.isEmpty() ? null : hits.get(0), timedOut));
+                    String pageDesc = snifferRef.getLastPageDescription();
+                    bestRef.set(new SniffResult(
+                            hits == null || hits.isEmpty() ? null : hits.get(0),
+                            timedOut,
+                            pageDesc == null ? "" : pageDesc));
                     latch.countDown();
                 }
             });
@@ -557,20 +586,21 @@ public final class DiscoveryEngine {
     }
 
     private static ExtractedLink enrichContext(ExtractedLink child, String parentContext) {
-        if (parentContext == null || parentContext.isBlank()) {
-            return child;
+        String baseSummary = !child.summaryHint.isBlank()
+                ? child.summaryHint
+                : LinkHeuristicScorer.resolveListSummary("", "", child.contextText, child.anchorText);
+        String combined = baseSummary;
+        if (parentContext != null && !parentContext.isBlank() && !combined.contains(parentContext)) {
+            combined = combined.isBlank()
+                    ? parentContext
+                    : (parentContext + " · " + combined);
         }
-        if (child.contextText.contains(parentContext)) {
-            return child;
-        }
-        String combined = child.contextText.isBlank()
-                ? parentContext
-                : (parentContext + " " + child.contextText);
-        if (combined.length() > 260) {
-            combined = combined.substring(0, 260).trim();
+        if (combined.length() > LinkHeuristicScorer.MAX_META_DESCRIPTION_CHARS) {
+            combined = combined.substring(0, LinkHeuristicScorer.MAX_META_DESCRIPTION_CHARS).trim();
         }
         return new ExtractedLink(child.url, child.anchorText, combined,
-                child.hasDurationHint, child.hasThumbnailHint, child.kind);
+                child.hasDurationHint, child.hasThumbnailHint, child.kind,
+                child.inNavChrome, baseSummary, child.videoFeatureScore);
     }
 
     private boolean sleepRespectingCancel(long delayMs) {
